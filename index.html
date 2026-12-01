@@ -321,6 +321,9 @@
   .factors-list { display: flex; flex-wrap: wrap; gap: 6px; }
   .factor-chip { background: var(--bg); border: 1px solid var(--border2); color: var(--purple); padding: 4px 10px; font-size: 12px; display: flex; align-items: center; gap: 6px; text-decoration: none; transition: border-color 0.15s, background 0.15s; cursor: pointer; }
   .factor-chip:hover { border-color: var(--purple); background: var(--purple-dim); }
+  .factor-chip.long { max-width: 100%; box-sizing: border-box; align-items: flex-start; }
+  .factor-chip.long .factor-digits { flex: 1 1 auto; min-width: 0; word-break: break-all; line-height: 1.6; max-height: 58px; overflow-y: auto; }
+  .factor-chip.long > span:not(.factor-digits) { flex: none; white-space: nowrap; padding-top: 3px; }
   .factor-chip .prime-tag { font-size: 9px; color: var(--text-muted); letter-spacing: 0.4px; }
   .factor-chip .composite-tag { font-size: 9px; color: var(--yellow); letter-spacing: 0.4px; }
   .factor-chip .fdb-arrow { font-size: 9px; color: var(--text-muted); margin-left: 2px; opacity: 0; transition: opacity 0.15s; }
@@ -1773,7 +1776,7 @@ function scheduleKvRetry() {
   if (_kvFlushTimer) return;
   const delay = Math.min(60000, 2000 * Math.pow(3, Math.max(0, _kvFlushFailures - 1)));
   _kvFlushTimer = setTimeout(() => { _kvFlushTimer = null; flushKv(); }, delay);
-  if (_kvFlushFailures >= 2) { try { showStorageWarning(); } catch (e) { logSwallowed('kvRetry/warn', e); } }
+  if (_kvFlushFailures >= 2) { try { showStorageWarning('This browser is failing to save your data (its store refused ' + _kvFlushFailures + ' writes in a row) — changes are NOT being kept. Push to GitHub, then reload the page.'); } catch (e) { logSwallowed('kvRetry/warn', e); } }
 }
 
 // Resolves true only when the dirty keys were COMMITTED to IndexedDB. False means
@@ -1828,6 +1831,7 @@ async function flushKv() {
 // Force any pending writes out now — used before a GitHub push and on page hide,
 // so a debounced write can't be lost by navigating away mid-timer.
 async function flushKvNow() {
+  try { flushHistory(); } catch (e) { logSwallowed('flushKvNow/history', e); }   // a held history is written with the rest
   if (_kvFlushTimer) { clearTimeout(_kvFlushTimer); _kvFlushTimer = null; }
   return flushKv();
 }
@@ -2025,8 +2029,12 @@ function repairCompositeRecords() {
   }
   if (fixed || selfDropped) {
     saveFDBCache(fdbCache);
-    addLog('Repaired ' + fixed + ' record(s) marked "composite, nothing known" that held factors — now CF'
-      + (selfDropped ? '; removed the number itself, listed as a "factor", from ' + selfDropped : ''), 'ok');
+    // Each part only when it happened: with nothing of the first kind the line began
+    // "Repaired 0 record(s)…".
+    const did = [];
+    if (fixed) did.push('Repaired ' + fixed + ' record(s) marked "composite, nothing known" that held factors — now CF');
+    if (selfDropped) did.push((fixed ? 'removed' : 'Removed') + ' the number itself, listed as a "factor", from ' + selfDropped + ' record(s)');
+    addLog(did.join('; '), 'ok');
   }
   return { fixed, selfDropped };
 }
@@ -2194,6 +2202,36 @@ function applyFdbUnknownSet() {
     }
   }
 }
+// PURE: a run as it is stored — the fields that carry something, in one fixed order.
+// Every read-site already falls back gracefully when a key is missing (a.poly||'—',
+// a.I?...:0, a.b2?...:null), so omitting empty ones changes nothing visible.
+function slimEcmRun(a) {
+  const out = { method: a.method, b1: a.b1, curves: a.curves, sigmas: a.sigmas };
+  if (a.b2) out.b2 = a.b2;
+  if (a.poly) out.poly = a.poly;
+  if (a.I) out.I = a.I;
+  if (a.tool && a.tool !== 'GMP-ECM') out.tool = a.tool;
+  if (a.source) out.source = a.source;
+  if (a.note) out.note = a.note;
+  // `date` is rendered in the ECM runs table — an earlier version of this
+  // whitelist omitted it, which silently blanked the DATE column on every
+  // save. Whitelisting is the right approach here, but it means any field
+  // added elsewhere has to be added here too or it vanishes on write.
+  if (a.date) out.date = a.date;
+  if (a.lastRun) out.lastRun = a.lastRun;
+  // `ms` is the real measured run time. Dropping it would quietly downgrade
+  // exact CPU figures back to estimates on the next save.
+  if (a.ms > 0) out.ms = a.ms;
+  // Curves a contributor ran (their sigmas): counted for planning, kept out of
+  // the time model. Dropped here, they would quietly become "yours".
+  if (Array.isArray(a.xs) && a.xs.length) out.xs = a.xs;
+  return out;
+}
+function slimEcmMap(d) {
+  const slimmed = {};
+  for (const [key, attempts] of Object.entries(d || {})) slimmed[key] = (attempts || []).map(slimEcmRun);
+  return slimmed;
+}
 function saveECM(d) {
   // The yield calibration is derived from this data, so it is stale the moment
   // this is written. It was never invalidated anywhere — computed once per session
@@ -2216,31 +2254,13 @@ function saveECM(d) {
     // save, this just JSON.stringify'd the raw, verbose objects directly).
     // 'note' and 'source' are left untouched — note is genuinely user-variable
     // in some entry paths, not a safe-to-omit constant.
-    const slimmed = {};
-    for (const [key, attempts] of Object.entries(d)) {
-      slimmed[key] = (attempts || []).map(a => {
-        const out = { method: a.method, b1: a.b1, curves: a.curves, sigmas: a.sigmas };
-        if (a.b2) out.b2 = a.b2;
-        if (a.poly) out.poly = a.poly;
-        if (a.I) out.I = a.I;
-        if (a.tool && a.tool !== 'GMP-ECM') out.tool = a.tool;
-        if (a.source) out.source = a.source;
-        if (a.note) out.note = a.note;
-        // `date` is rendered in the ECM runs table — an earlier version of this
-        // whitelist omitted it, which silently blanked the DATE column on every
-        // save. Whitelisting is the right approach here, but it means any field
-        // added elsewhere has to be added here too or it vanishes on write.
-        if (a.date) out.date = a.date;
-        if (a.lastRun) out.lastRun = a.lastRun;
-        // `ms` is the real measured run time. Dropping it would quietly downgrade
-        // exact CPU figures back to estimates on the next save.
-        if (a.ms > 0) out.ms = a.ms;
-        // Curves a contributor ran (their sigmas): counted for planning, kept out of
-        // the time model. Dropped here, they would quietly become "yours".
-        if (Array.isArray(a.xs) && a.xs.length) out.xs = a.xs;
-        return out;
-      });
-    }
+    const slimmed = slimEcmMap(d);
+    // The page keeps THIS copy too. It kept the one it was handed — a run just imported
+    // still had its empty poly and I and its default tool — and a push sends what the
+    // page holds: GitHub got the long form, a reload brought back the short one, and
+    // the next push sent every block the import had touched a second time, with
+    // nothing in it changed (26 Nov: 9 files, 1,401 lines, to strip 1,383 runs).
+    _ecmCache = slimmed;
     kvSet(ECM_KEY, JSON.stringify(slimmed));
     markDirty('ECM runs');
   } catch(e) {
@@ -2320,7 +2340,29 @@ function saveHistory(h) {
   _historyCache = h;
   invalidateYieldCalib();   // finds changed; the measured yield is now stale
   _provIndex = null; // index is derived — rebuild on next query
+  // An import that finds hundreds of factors holds the write: the list is 77,000 rows,
+  // and writing it out once per factor was 8 ms each — see holdHistorySaves.
+  if (_historyHold > 0) { _historyHeld = true; return; }
   kvSet(HISTORY_KEY, JSON.stringify(h));
+}
+let _historyHold = 0, _historyHeld = false;
+// Write a held history now (a push, the page closing): nothing waits on the hold.
+function flushHistory() {
+  if (!_historyHeld || !_historyCache) return false;
+  _historyHeld = false;
+  kvSet(HISTORY_KEY, JSON.stringify(_historyCache));
+  return true;
+}
+// Hold the history's writes; the returned function releases the hold and writes once.
+function holdHistorySaves() {
+  _historyHold++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    _historyHold = Math.max(0, _historyHold - 1);
+    if (_historyHold === 0) flushHistory();
+  };
 }
 // Strip a prime-power suffix: provenance is about the prime, not its exponent.
 function _factorBase(f) { return String(f).split('^')[0]; }
@@ -2338,6 +2380,10 @@ function recordDiscovery(n, factorStr, srcCode) {
   h.push([n, Math.floor(Date.now() / 1000), base.length, srcCode, hash]);
   idx.set(key, srcCode);
   saveHistory(h);
+  // The index was just brought up to date by hand. saveHistory throws it away (right
+  // for a merge, which rewrites the list) — and the next discovery rebuilt it from all
+  // 77,000 rows: 22 ms per factor, 15 s of a 46 s import that recorded 692 of them.
+  _provIndex = idx;
   return true;
 }
 function getProvIndex() {
@@ -4882,7 +4928,8 @@ function normalizeEcmAttempts(attempts) {
     const u = new Set([...(hit.sigmas||[]), ...(a.sigmas||[])]);
     if (u.size) hit.sigmas = Array.from(u);
     if ((a.xs && a.xs.length) || (hit.xs && hit.xs.length)) hit.xs = Array.from(new Set([...(hit.xs||[]), ...(a.xs||[])]));
-    hit.curves = String(Math.max(parseInt(hit.curves)||0, parseInt(a.curves)||0, u.size));
+    // (A count of none stays "none": two P±1 rows, each with '', used to come out as "0".)
+    { const c = Math.max(parseInt(hit.curves)||0, parseInt(a.curves)||0, u.size); if (c > 0 || String(hit.curves == null ? '' : hit.curves) !== '') hit.curves = String(c); }
     // Measured time merges the same way curves do — MAX, not sum. This branch
     // treats the two records as overlapping reports of the same work (that's why
     // curves takes the max), so summing the times would double-count.
@@ -4895,6 +4942,18 @@ function normalizeEcmAttempts(attempts) {
   return out;
 }
 
+// PURE: two lists as one set, in an order both sides of an exchange arrive at. The side
+// that already holds everything keeps its list as it is (nothing changes, nothing to
+// send); when each has something the other lacks — or they hold the same in a different
+// order — the union is sorted. Mine-first made A's union and B's union two different
+// lists of the same curves, and a list is compared in order.
+function unionInOneOrder(mine, theirs, union) {
+  const u = union || new Set([...mine, ...theirs]);
+  if (u.size === mine.length && u.size === theirs.length) return mine.every((x, i) => x === theirs[i]) ? mine : Array.from(u).sort();
+  if (u.size === mine.length) return mine;
+  if (u.size === theirs.length) return theirs.slice();
+  return Array.from(u).sort();
+}
 function mergeEcmData(remoteEcm) { return mergeEcmInto(loadECM(), remoteEcm); }
 // PURE: local and remote are left untouched. Local runs are deep-copied first — the
 // merge extends runs in place (sigmas, curves, dates), and the push guard calls this on
@@ -4915,14 +4974,29 @@ function mergeEcmInto(local, remoteEcm) {
       const hs = hit.sigmas || [], as = a.sigmas || [];
       if (hs.length || as.length) {
         const u = new Set(hs); for (const s of as) u.add(s);
-        hit.sigmas = Array.from(u);
-        if ((a.xs && a.xs.length) || (hit.xs && hit.xs.length)) hit.xs = Array.from(new Set([...(hit.xs||[]), ...(a.xs||[])]));
+        hit.sigmas = unionInOneOrder(hs, as, u);
+        if ((a.xs && a.xs.length) || (hit.xs && hit.xs.length)) hit.xs = unionInOneOrder(hit.xs || [], a.xs || []);
         hit.curves = String(Math.max(u.size, parseInt(hit.curves)||0, parseInt(a.curves)||0));
       } else {
         const hc = parseInt(hit.curves) || 0, ac = parseInt(a.curves) || 0;
         if (ac > hc) hit.curves = String(ac);
+        // "no sigmas" is written both as an empty list and as no list: one way on both sides.
+        if (Array.isArray(a.sigmas) && !Array.isArray(hit.sigmas)) hit.sigmas = [];
       }
-      if (a.b2 && !hit.b2) hit.b2 = a.b2;
+      // What DESCRIBES the run — its B2, note, source, tool — by a rule that gives both
+      // sides of an exchange the same answer: the one that says something, and when both
+      // do and differ, the one that sorts first. It was "mine, unless I have none": two
+      // browsers that had each logged the same run in their own words kept their own,
+      // and each one's next pull found GitHub "lacking" its version and pushed it back —
+      // the same file, to and fro, for as long as both were in use.
+      for (const f of ['b2', 'poly', 'I', 'tool', 'source', 'note']) {
+        const mine = hit[f], theirs = a[f];
+        if (theirs != null && theirs !== '' && (mine == null || mine === '' || String(theirs) < String(mine))) hit[f] = theirs;
+      }
+      // A contributor's curves stay marked as theirs, whichever side knew.
+      if (!(hs.length || as.length) && ((a.xs && a.xs.length) || (hit.xs && hit.xs.length))) hit.xs = unionInOneOrder(hit.xs || [], a.xs || []);
+      // The same bound written two ways ("11000", "11e3"): one spelling, by the same rule.
+      if (String(a.b1) !== String(hit.b1) && String(a.b1) < String(hit.b1)) hit.b1 = a.b1;
       // Timestamps and measured time, which the sigma/curve merge above ignored.
       // They matter for the same reason the yield report has two halves: `date` is
       // when an attempt was first made and `lastRun` when it was last extended, and
@@ -5178,7 +5252,7 @@ function buildSyncPayload() {
     cofactorDigits: loadCofDigitsCache(),
     // Timing-calibration samples — pooling across devices gives a more stable
     // median. Small and bounded (capped at CALIB_MAX_SAMPLES, deduped on merge).
-    calib: (loadCalib().s || []),
+    calib: mergedCalibSamples(loadCalib().s, []),          // in the one order every browser writes
     // Proven sieve depth per entry. Small (n -> limit) and it must travel: it is
     // not derived from anything else, so a machine that pulls without it silently
     // reverts to "nothing proven" and the probability model starts valuing ECM
@@ -5192,7 +5266,7 @@ function buildSyncPayload() {
     // Decisions on other people's submissions, with their names and notes.
     contributions: loadContributions(),
     // What your machines are running, so contributors' exports plan around it.
-    queue: loadQueue(),
+    queue: pruneQueue(loadQueue(), Date.now()),   // what GitHub gets never carries a released batch's runs
     // Every sieve run's measured CPU time, for the yield report.
     sieveLog: loadSieveLog(),
     // Entries confirmed fully factored on FactorDB whose missing prime is too large
@@ -7619,7 +7693,7 @@ function loadQueue() {
   catch (e) { return []; }
 }
 function saveQueue(list) {
-  try { kvSet(QUEUE_KEY, JSON.stringify(list)); } catch (e) { logSwallowed('queue/save', e); }
+  try { kvSet(QUEUE_KEY, JSON.stringify(pruneQueue(list, Date.now()))); } catch (e) { logSwallowed('queue/save', e); }
   markDirty('queue');
 }
 // PURE: the batch an export hands out — held until its slowest core should be done,
@@ -7655,9 +7729,23 @@ function withQueued(ecm, queued) {
   }
   return out;
 }
-// PURE: batches no one needs any more — lapsed for longer than the grace period.
+// PURE: the queue without what no one needs any more. A batch that lapsed is dropped
+// after the grace period. A RELEASED batch holds nothing either — but it was kept whole
+// until its `until`, which for a 20,000-run export lies years ahead: thirteen released
+// batches, 125,896 runs, made meta.json 3.5 MB, downloaded by every visitor and sent
+// again with every push that touched it. Released, a batch is now only a marker (so
+// another browser still holding it learns of the release), and the marker goes too
+// after QUEUE_RELEASED_DAYS.
+const QUEUE_RELEASED_DAYS = 60;
 function pruneQueue(list, now) {
-  return (list || []).filter(b => b && Date.parse(b.until) + QUEUE_GRACE_DAYS * 86400e3 > now);
+  const out = [];
+  for (const b of list || []) {
+    if (!b || !(Date.parse(b.until) + QUEUE_GRACE_DAYS * 86400e3 > now)) continue;
+    if (!b.released) { out.push(b); continue; }
+    if (!(Date.parse(b.released) + QUEUE_RELEASED_DAYS * 86400e3 > now)) continue;
+    out.push((b.runs || []).length || (b.done || []).length ? Object.assign({}, b, { runs: [], done: [] }) : b);
+  }
+  return out;
 }
 // PURE: two queues as one, by batch id: imports seen anywhere count, a release anywhere stands.
 function mergeQueueLists(local, remote, now) {
@@ -8675,6 +8763,12 @@ function exportFDBCheckList() {
 // the same path a live query uses, so status, factors, provenance and the stored
 // FactorDB id all behave exactly as an in-browser check would.
 // Holds the values while it runs (see holdingValues).
+const FDB_RESULT_STATUSES = ['C', 'CF', 'FF', 'P', 'PRP', 'U', 'Unit', 'UN'];
+// PURE: a factor as a FactorDB answer may give it — "p" or "p^k", p in digits with no
+// leading zero, k from 1 up. Anything else ("abc", "-3", "null^null", "7^x") is not a
+// factor, and cannot be checked against E(n) either: unchecked, it used to be KEPT, and
+// sat in the entry's factor list breaking every later sum over it.
+function wellFormedFactor(f) { return /^[1-9]\d*(\^[1-9]\d{0,5})?$/.test(String(f)); }
 async function importFDBResults(...args) { return holdingValues(_importFDBResults, args); }
 // What to say about a results file the browser cannot take in. A check of every entry
 // once wrote a 1 GB file — the unfactored cofactors in full — past what a browser
@@ -8700,6 +8794,11 @@ async function _importFDBResults(file) {
     return;
   }
 
+  // A file that is JSON but not a map of results — null, a number, a list.
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    alert('That file holds no FactorDB results — it should be the JSON that  euler.py check  writes: one record per E(n).');
+    return;
+  }
   showAllEntriesFor('the FactorDB import');
   let applied = 0, skipped = 0, notFound = 0, biggest = 0;
   const all = Object.entries(data);
@@ -8709,7 +8808,7 @@ async function _importFDBResults(file) {
   if (valuesMissing(named)) await needValues(named, 'the FactorDB import');
   let done = 0, lastBreath = Date.now();
   // One save of the FactorDB records at the end, not one per entry — see holdFdbSaves.
-  const releaseSaves = holdFdbSaves();
+  const releaseSaves = holdFdbSaves(), releaseHistory = holdHistorySaves();   // and one of the discovery history
   try {
   for (const [label, rec] of all) {
     // Say how far it has got, and let the page breathe — by the clock: 250 of the
@@ -8724,14 +8823,18 @@ async function _importFDBResults(file) {
     const n = parseInt(m[1]);
     const entry = entryByN(n);
     if (!entry || !entry.val) { notFound++; continue; }
-    if (!rec || !rec.status) { skipped++; continue; }
+    // A status FactorDB does not have, or factors that are not a list, is no answer:
+    // applied, an unknown code counted as "FactorDB knows nothing" and took a fully
+    // factored entry's record down to CF.
+    if (!rec || typeof rec.status !== 'string' || !FDB_RESULT_STATUSES.includes(rec.status)
+        || (rec.factors != null && !Array.isArray(rec.factors))) { skipped++; continue; }
     try {
       applyFdbResult({ status: rec.status, factors: rec.factors || [], id: rec.id }, n, entry.val);
       applied++;
       if (entry.val.length > biggest) biggest = entry.val.length;
     } catch(e) { logSwallowed('importFDBResults/apply:' + n, e); skipped++; }
   }
-  } finally { releaseSaves(); }
+  } finally { releaseHistory(); releaseSaves(); }
   // Clear anything FactorDB has now confirmed.
   //
   // reconcileSubmitted only ever ran from "Check submitted", which needs a working
@@ -8739,8 +8842,11 @@ async function _importFDBResults(file) {
   // left the pending count untouched, showing work as outstanding that FactorDB had
   // already taken. The comment on the old submitted re-check claimed importing cleared them
   // "like any other confirmation"; nothing on this path made that true.
+  // The COUNT: reconcileSubmitted answers { cleared, remaining }, and the whole answer was
+  // put in the log line — "· [object Object] submission(s) confirmed and cleared", after
+  // every import, whether anything had been cleared or not.
   let cleared = 0;
-  try { cleared = reconcileSubmitted(); } catch(e) { logSwallowed('importFDBResults/reconcile', e); }
+  try { cleared = (reconcileSubmitted() || {}).cleared || 0; } catch(e) { logSwallowed('importFDBResults/reconcile', e); }
 
   allEntries = buildEntries(); replayFDBCache(); applyFilters(); renderStats();
   markDirty('imported FactorDB results');
@@ -9536,9 +9642,14 @@ function importEcmJson(text, label) {
       + '(an object with an "ecm" key) or a bare map of E(n) → attempts.');
     return;
   }
-  const keys = Object.keys(remote).filter(k => /^\d+$/.test(k) && Array.isArray(remote[k]));
+  // Only what is sound goes in — see cleanEcmImport. (The check that follows used to
+  // look for numeric keys with lists, and then merge the whole file regardless.)
+  const cleaned = cleanEcmImport(remote, (n) => !!entryByN(n) || hasValue(n));
+  const keys = Object.keys(cleaned.ecm);
   if (!keys.length) {
-    alert('That JSON has no ECM data in it — no numeric E(n) keys with attempt lists.');
+    alert('That JSON has no ECM data in it — no numeric E(n) keys with attempt lists.'
+      + (cleaned.droppedNumbers || cleaned.droppedRuns ? '\n\n(' + cleaned.droppedNumbers + ' key(s) that are not entries here and '
+        + cleaned.droppedRuns + ' item(s) that are not runs were left out.)' : ''));
     return;
   }
 
@@ -9554,7 +9665,7 @@ function importEcmJson(text, label) {
   let merged;
   // As the pull does: a file saved before a withdrawal or a deletion here still
   // holds those runs, and restoring it brought them back — and pushed them.
-  try { merged = applyWithdrawals(applyDeletionsToEcm(mergeEcmData(remote), deletedHere()), loadContributions()); }
+  try { merged = applyWithdrawals(applyDeletionsToEcm(mergeEcmData(cleaned.ecm), deletedHere()), loadContributions()); }
   catch (e) { alert('Could not merge that file: ' + e.message); return; }
   const afterStats = { n: Object.keys(merged).length, att: countAttempts(merged),
                        sig: countSigmas(merged), cur: countCurves(merged) };
@@ -9575,6 +9686,8 @@ function importEcmJson(text, label) {
       + '   (+' + d('cur').toLocaleString() + ')\n'
     + '  sigmas     ' + beforeStats.sig.toLocaleString() + '  →  ' + afterStats.sig.toLocaleString()
       + '   (+' + d('sig').toLocaleString() + ')\n\n'
+    + (cleaned.droppedNumbers || cleaned.droppedRuns ? 'Left out: ' + cleaned.droppedNumbers.toLocaleString() + ' key(s) that are not entries here, '
+        + cleaned.droppedRuns.toLocaleString() + ' item(s) that are not runs.\n\n' : '')
     + 'Nothing was replaced — attempts already here kept their curve counts, and\n'
     + 'sigma sets were unioned, so importing this file again will change nothing.\n\n'
     + 'Attempts carrying no date stay OUT of the "since tracking began" column,\n'
@@ -9759,6 +9872,94 @@ function parseEcmLogBlocks(text) {
   return { blocks, totalTimeMs };
 }
 
+// PURE: is this a B1 a run can have been made with — a finite number from 2 up?
+function usableBound(b1) { const v = parseB1(b1); return Number.isFinite(v) && v >= 2 && v <= 1e15; }
+// PURE: what of a runs file (a results_ecm.json, or a hand-made map) can be merged.
+// It was merged as it came: a key that is no entry ("banana", "-4", an n far beyond the
+// data) became an entry of the store and a file on GitHub, and a "run" that is no run
+// (a number, a list, a method that is an object) sat in an entry's window as
+// "[object Object]". Kept: runs on a known entry, with a method this page knows and
+// fields of the shapes it writes. A stored B1 of 0 is one of those shapes — the
+// oldest records, taken from FactorDB's work log, have it.
+function cleanEcmImport(remote, isEntry) {
+  const ecm = {};
+  let droppedNumbers = 0, droppedRuns = 0;
+  const strOrNum = (x) => typeof x === 'string' || (typeof x === 'number' && Number.isFinite(x));
+  for (const [k, list] of Object.entries(remote || {})) {
+    if (!/^\d+$/.test(k) || !Array.isArray(list) || (isEntry && !isEntry(Number(k)))) { droppedNumbers++; continue; }
+    const runs = [];
+    for (const a of list) {
+      // parseB1 answers 0 for whatever it cannot read, so "0" is taken only when written as 0.
+      const b1ok = a && strOrNum(a.b1) && (usableBound(a.b1) || /^\s*0+(\.0*)?\s*$/.test(String(a.b1)));
+      const ok = a && typeof a === 'object' && !Array.isArray(a)
+        && (a.method === 'ECM' || a.method === 'P-1' || a.method === 'P+1')
+        && b1ok
+        && (a.b2 == null || strOrNum(a.b2))
+        && (a.curves == null || strOrNum(a.curves))
+        && (a.sigmas == null || (Array.isArray(a.sigmas) && a.sigmas.every(x => typeof x === 'string')))
+        && (a.xs == null || (Array.isArray(a.xs) && a.xs.every(x => typeof x === 'string')))
+        && (a.ms == null || (typeof a.ms === 'number' && Number.isFinite(a.ms) && a.ms >= 0))
+        && ['poly', 'I', 'tool', 'source', 'note', 'date', 'lastRun'].every(f => a[f] == null || typeof a[f] === 'string');
+      if (ok) runs.push(a); else droppedRuns++;
+    }
+    if (runs.length) ecm[k] = runs;
+  }
+  return { ecm, droppedNumbers, droppedRuns };
+}
+// Whose cofactor is this number? Returns a lookup for one import: number → n, or null.
+//
+// It used to try EVERY loaded value — turned into a number, one after another — until one
+// was divisible: 33 s of frozen page for each run on a number that is nobody's (a log
+// from other work, a wrong file), and a file of a hundred such runs was the best part of
+// an hour. And the first value divisible was taken, so a small number — 12345 divides
+// plenty of E(n) — was booked on whichever entry came first.
+//
+// A cofactor is E(n) with known factors divided out, so it is nearly E(n)'s size:
+//   1. the entries it could be by size, given the factors each holds (ownerCandidates —
+//      the rule the review of a submission uses), then
+//   2. the nearest larger ones, in case a factor not recorded here was divided out too —
+//      while the import's allowance for searching lasts.
+// A number under COFACTOR_MATCH_MIN_DIGITS is matched to nothing: it proves nothing
+// about whose it is. Each answer is remembered, so the same cofactor run at five levels
+// is looked for once.
+const COFACTOR_MATCH_MIN_DIGITS = 20;
+const OWNER_NEAR = 80;                 // how many of the nearest larger entries step 2 tries
+const OWNER_SEARCH_BUDGET_MS = 8000;   // step 2, over one whole import
+function cofactorOwnerFinder() {
+  const memo = new Map();
+  let bySize = null, spent = 0;
+  const nearest = (len) => {
+    if (!bySize) bySize = (allEntries || []).map(e => [e.n, entryDigits(e) || 0]).filter(x => x[1] > 0).sort((a, b) => a[1] - b[1]);
+    let lo = 0, hi = bySize.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (bySize[mid][1] < len) lo = mid + 1; else hi = mid; }
+    return bySize.slice(lo, lo + OWNER_NEAR).map(x => x[0]);
+  };
+  return (num) => {
+    num = String(num);
+    if (memo.has(num)) return memo.get(num);
+    let found = null;
+    if (num.length >= COFACTOR_MATCH_MIN_DIGITS && /^\d+$/.test(num)) {
+      let b = null; try { b = BigInt(num); } catch (e) { b = null; }
+      if (b != null && b > 1n) {
+        const divides = (n) => {
+          const v = eulerValues[n];
+          if (!v || num.length > v.length) return false;
+          const big = bigOfDecimal(v);
+          return big != null && big % b === 0n;
+        };
+        const likely = ownerCandidates(num.length);
+        for (const n of likely) if (divides(n)) { found = n; break; }
+        if (found == null && spent < OWNER_SEARCH_BUDGET_MS) {
+          const t0 = Date.now(), tried = new Set(likely);
+          for (const n of nearest(num.length)) { if (!tried.has(n) && divides(n)) { found = n; break; } }
+          spent += Date.now() - t0;
+        }
+      }
+    }
+    memo.set(num, found);
+    return found;
+  };
+}
 // Holds the values while it runs (see holdingValues).
 async function processEcmLogText(...args) { return holdingValues(_processEcmLogText, args); }
 async function _processEcmLogText(text, sourceLabel, opts) {
@@ -9781,19 +9982,19 @@ async function _processEcmLogText(text, sourceLabel, opts) {
     return;
   }
 
-  // Match each block's number to an E(n) by exact value (or division for a cofactor).
-  // Search ALL loaded euler values — not just entries in the current visible range —
-  // so an import works regardless of the top-right E(n) range filter.
-  const valByNum = new Map();   // exact number -> n
-  const allLoaded = [];          // [{n, val}] for division fallback
-  for (const [nStr, val] of Object.entries(eulerValues)) {
-    if (!val) continue;
-    valByNum.set(val, parseInt(nStr));
-    allLoaded.push({ n: parseInt(nStr), val });
-  }
+  // A block without a usable run comment is matched to its E(n) by the number it ran on:
+  // E(n) itself, or a cofactor of one. Both lookups are made only when such a block
+  // turns up — an export's own files name every run, and building the index of every
+  // value (1.1 GB of digits to hash) cost each import a second for nothing.
+  let valByNum = null;
+  const exactOwner = (num) => {
+    if (!valByNum) { valByNum = new Map(); for (const [nStr, val] of Object.entries(eulerValues)) if (val) valByNum.set(val, parseInt(nStr)); }
+    return valByNum.has(num) ? valByNum.get(num) : null;
+  };
+  const cofactorOwnerOf = cofactorOwnerFinder();
   const ecmData = loadECM();
 
-  let runsRecorded = 0, factorsNew = 0, factorsDup = 0, unmatched = 0, fdbCompositeLookups = 0, killedRuns = 0, calibSamples = 0, inFlight = 0, unknownMethod = 0;
+  let runsRecorded = 0, factorsNew = 0, factorsDup = 0, unmatched = 0, fdbCompositeLookups = 0, killedRuns = 0, calibSamples = 0, inFlight = 0, unknownMethod = 0, badBound = 0;
   let ecmRuns = 0, pm1Runs = 0, pp1Runs = 0, totalCurves = 0;
   const summary = [];
   const dirtyN = new Set();
@@ -9805,6 +10006,11 @@ async function _processEcmLogText(text, sourceLabel, opts) {
     return e;
   };
 
+  // One save of the FactorDB records and of the discovery history when the blocks are
+  // done, not one per factor found: each rewrote the whole store (24 ms and 8 ms), and
+  // a two-week run that found 692 factors froze the page for 46 s on that.
+  const releaseRecords = holdFdbSaves(), releaseHistory = holdHistorySaves();
+  try {
   for (const [bi, blk] of blocks.entries()) {
     let nOwner = null;
     // 1. PREFERRED: the run-comment already told us exactly which E(n) this run was
@@ -9818,18 +10024,9 @@ async function _processEcmLogText(text, sourceLabel, opts) {
       nOwner = opts.ownerOf(bi);
     } else if (blk.commentN != null && eulerValues[blk.commentN] != null) {
       nOwner = blk.commentN;
-    } else if (blk.numberIsClean && valByNum.has(blk.number)) {
-      nOwner = valByNum.get(blk.number);
     } else if (blk.numberIsClean) {
-      // maybe we ran a cofactor: find an E(n) the number divides into
-      let bBig; try { bBig = BigInt(blk.number); } catch { bBig = null; }
-      if (bBig != null) {
-        for (const cand of allLoaded) {
-          if (blk.number.length > cand.val.length) continue;
-          let vBig; try { vBig = BigInt(cand.val); } catch { continue; }
-          if (vBig % bBig === 0n) { nOwner = cand.n; break; }
-        }
-      }
+      nOwner = exactOwner(blk.number);
+      if (nOwner == null) nOwner = cofactorOwnerOf(blk.number);   // maybe we ran a cofactor
     }
     if (opts.only && !opts.only(bi, nOwner)) continue;   // a part you did not accept
     if (nOwner == null) {
@@ -9868,7 +10065,10 @@ async function _processEcmLogText(text, sourceLabel, opts) {
     // separate sessions SUM correctly (20 then 80 -> 100) while re-importing the same
     // log is idempotent (the same sigmas are already counted, so nothing is added).
     // Falls back to the "Run K out of M" count when a log lacks sigma lines.
-    if (blk.b1 && !opts.factorsOnly) {
+    // A B1 that is no bound — "B1=-5", "1e999", a line cut in half — is not a run to book:
+    // it was stored as B1 = 0, beside the real runs. (Its factors are still checked and kept.)
+    if (blk.b1 && !opts.factorsOnly && !usableBound(blk.b1)) badBound++;
+    else if (blk.b1 && !opts.factorsOnly) {
       const key = String(owner.n);
       if (!ecmData[key]) ecmData[key] = [];
       // Collapse anything an EARLIER import already duplicated, before looking for
@@ -10090,8 +10290,13 @@ async function _processEcmLogText(text, sourceLabel, opts) {
       else if (res === 'dup') { factorsDup++; }
     }
   }
+  } finally { releaseHistory(); releaseRecords(); }
 
-  if (runsRecorded) saveECM(ecmData);
+  // Splitting a composite and asking FactorDB both wait, and a pull that lands in the
+  // wait puts a NEW store in place (its merge). Saving the one this import started from
+  // would then write over what the pull brought — runs GitHub is recorded as having
+  // delivered, so they would never be fetched again. Both are kept instead.
+  if (runsRecorded) { const held = loadECM(); saveECM(held === ecmData ? ecmData : mergeEcmInto(ecmData, held)); }
   if (runsRecorded || factorsNew) {
     // Rebuild entries from the persistent stores so newly-found factors (which may
     // belong to entries outside the current view) are reflected, then re-render.
@@ -10117,6 +10322,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   if (pp1Runs) statsParts.push(pp1Runs + ' P+1');
   if (killedRuns) statsParts.push(killedRuns + ' interrupted before completing (not counted)');
   if (inFlight) statsParts.push(inFlight + ' P±1 run' + (inFlight === 1 ? '' : 's') + ' still in stage 2 (import again when done)');
+  if (badBound) statsParts.push(badBound + ' run' + (badBound === 1 ? '' : 's') + ' skipped: the B1 in the log is not a usable bound');
   if (unknownMethod) statsParts.push(unknownMethod + ' P±1 run' + (unknownMethod === 1 ? '' : 's') + ' skipped: no [P-1]/[P+1] header or run comment says which');
   const statsLine = statsParts.length ? statsParts.join(' · ') : '';
 
@@ -10173,14 +10379,30 @@ function bigOfDecimal(str) {
   return v;
 }
 
+// PURE: a number given in decimal, modulo m — worked through the digits a piece at a
+// time, so the number itself is never built. Asking whether a 15-digit factor divides a
+// 106,000-digit E(n) took one whole conversion of E(n) (7 ms in Chrome, 43 ms in
+// Firefox even the fast way); this takes about a millisecond in either.
+function decimalMod(str, m) {
+  const s = String(str), CH = 128, shift = 10n ** BigInt(CH);
+  let r = 0n, i = s.length % CH;
+  if (i) r = BigInt(s.slice(0, i)) % m;
+  for (; i < s.length; i += CH) r = (r * shift + BigInt(s.slice(i, i + CH))) % m;
+  return r;
+}
 function factorDividesValue(valStr, factorStr) {
   const base = String(factorStr).split('^')[0];
   if (!/^\d+$/.test(base)) return null;
   try {
-    const v = bigOfDecimal(valStr);
-    if (v == null) return null;
+    const s = String(valStr);
+    if (!/^\d+$/.test(s)) return null;
     const b = BigInt(base);
     if (b <= 1n) return false;
+    // A factor of ordinary size never needs E(n) as a number; a huge one (a prime
+    // cofactor of thousands of digits) is the rare case, and takes the long way.
+    if (base.length <= 1000) return decimalMod(s, b) === 0n;
+    const v = bigOfDecimal(s);
+    if (v == null) return null;
     return v % b === 0n;
   } catch(e) { logSwallowed('factorDividesValue', e); return null; }
 }
@@ -10219,6 +10441,14 @@ function recordEcmFactor(entry, factorStr, method, opts) {
       new Error('factor ' + String(factorStr).slice(0, 24) + '… does not divide E(' + n + ')'));
     return 'invalid';
   }
+  // E(n) itself divides E(n), and is no find. A log line naming it as the factor found
+  // (GMP-ECM's own "Found input number" is dropped by the parser; a line written by
+  // hand, or by someone else's tool, is not) made an entry with no factors FULLY
+  // FACTORED — its 115,447-digit value its one "prime factor".
+  if (String(factorStr).split('^')[0] === String(entry.val)) {
+    logSwallowed('recordEcmFactor/rejected', new Error('the "factor" reported for E(' + n + ') is E(' + n + ') itself'));
+    return 'invalid';
+  }
 
   const existing = (entry.factors || []).filter(f => f && f !== '1');
   // already have this prime base?
@@ -10234,13 +10464,17 @@ function recordEcmFactor(entry, factorStr, method, opts) {
   // Recompute status: does the product of known primes equal the full value?
   let status = entry.status;
   try {
-    const vBig = BigInt(entry.val);
     let prod = 1n;
     for (const f of merged) { const { base, exp } = parsePow(f); prod *= BigInt(base) ** BigInt(exp); }
+    // E(n) itself is built only when the factors could BE all of it — they have as many
+    // digits. Until then the product is a few dozen digits against 100,000, and building
+    // E(n) to compare them was most of the cost of recording a factor.
+    const val = String(entry.val);
+    const all = bigDigits(prod) === val.length && prod === bigOfDecimal(val);
     // Fully factored only when nothing known-composite remains: an unsplit composite
     // kept as a factor still needs splitting, however completely the factors multiply.
-    if (prod === vBig)      status = (opts && opts.composite) ? 'partial' : 'full';
-    else if (vBig % prod === 0n) status = 'partial';   // some primes known, cofactor remains
+    if (all) status = (opts && opts.composite) ? 'partial' : 'full';
+    else if (decimalMod(val, prod) === 0n) status = 'partial';   // some primes known, cofactor remains
     else status = entry.status; // shouldn't happen (factor divides value), keep as-is
   } catch { /* keep current status */ }
 
@@ -10394,6 +10628,37 @@ function cancelPoll() {
 // Returns: { status, factors, source, entryStatus, factorsAddedToEntry,
 //            statusChanged, priorEntryStatus }
 // ─────────────────────────────────────────────────────────────────────────────
+// Does this factor of E(n) stand as a prime — tested here, or on your word?
+//
+// Asked when FactorDB answers "not fully factored" (CF) while the factors held
+// multiply back to the whole number: then either the largest is the unfactored
+// cofactor, stored as a prime by an old fault, or it really is prime and FactorDB has
+// not caught up. For a number of tens of thousands of digits FactorDB can list the
+// cofactor as "unknown" for months, so its CF says only that IT has not confirmed the
+// prime — not that the prime is composite.
+//
+// Up to the size a typed factor is tested at the door (MANUAL_PRIMALITY_MAX_DIGITS)
+// the test is simply run. It used to stop at the 300 digits of the modal's labels, so a
+// 600-digit prime this page had itself tested on the way in was removed by the next
+// FactorDB check.
+//
+// Past that size nothing here can tell, and what counts is your own statement:
+//   - you typed the factor in and answered yes to "add it only if you know it is
+//     prime" — its history row says 'm', which nothing else writes at that size;
+//   - or you marked the entry verified complete.
+// Without either, a factor too large to test goes, as before: a cofactor is prime
+// about once in 2.3 x its digit count, and 90 real records held one as a "prime".
+function factorStandsAsPrime(n, f) {
+  const base = String(f).split('^')[0];
+  if (!/^\d+$/.test(base)) return false;
+  if (base.length <= MANUAL_PRIMALITY_MAX_DIGITS) {
+    try { return isProbablePrime(BigInt(base)); }
+    catch (e) { logSwallowed('factorStandsAsPrime', e); return false; }
+  }
+  try { return factorProvenance(n, base) === 'm' || isVerifiedComplete(n); }
+  catch (e) { logSwallowed('factorStandsAsPrime/vouch', e); return false; }
+}
+
 function applyFdbResult(data, n, numberStr) {
   const rawStatus = data.status || 'U';
   // FactorDB's documented statuses are C, CF, FF, P, PRP, U and Unit. 'UN' is
@@ -10443,6 +10708,15 @@ function applyFdbResult(data, n, numberStr) {
   // number itself as its only "factor"; it used to be stored as one.)
   if ((status === 'CF' || status === 'C') && numberStr) {
     fdbPrimes = fdbPrimes.filter(f => String(f).split('^')[0] !== String(numberStr));
+  }
+  // Only what is a factor in form (after the cofactor above is set aside: that one may
+  // be written "C5000"). See wellFormedFactor.
+  {
+    const sound = fdbPrimes.filter(wellFormedFactor);
+    if (sound.length !== fdbPrimes.length) {
+      logSwallowed('applyFdbResult/malformed', new Error((fdbPrimes.length - sound.length) + ' item(s) in the answer for E(' + n + ') are not factors'));
+      fdbPrimes = sound;
+    }
   }
 
   const entry = entryByN(n);
@@ -10517,23 +10791,28 @@ function applyFdbResult(data, n, numberStr) {
   // hold multiply back to the whole number, the largest of them cannot be prime —
   // it is the unfactored remainder. That is exact, needs no primality test, and
   // costs one multiplication.
+  let largestStands = null;   // answered once: a 1,000-digit test takes about two seconds
+  let droppedCofactor = false;
   if (status === 'CF' && numberStr && merged.length > 1) {
     try {
-      const target = bigOfDecimal(numberStr);
-      if (target == null) throw new Error('not a decimal number');
+      if (!/^\d+$/.test(String(numberStr))) throw new Error('not a decimal number');
       let prod = 1n;
       for (const f of merged) {
         const { base, exp } = parseFactorPower(f);
         prod *= BigInt(base) ** BigInt(exp);
       }
-      if (prod === target) {
+      // The value is read as a number only when the product is as long as it is —
+      // for nearly every CF answer it is a few dozen digits against 50,000.
+      if (bigDigits(prod) === String(numberStr).length && prod === bigOfDecimal(numberStr)) {
         const largest = merged.reduce((a, b) =>
           parseFactorExpr(a).value > parseFactorExpr(b).value ? a : b);
-        // Unless it is PROVABLY prime, in which case the product matching means the
-        // entry really is complete and FactorDB's CF is simply behind. Arithmetic
-        // evidence beats a stale verdict; absence of evidence does not.
-        const provable = labelFactor(largest) === 'prime';
-        if (!provable) {
+        // Unless it STANDS as a prime — tested here, or on your word (see
+        // factorStandsAsPrime) — in which case the product matching means the entry
+        // really is complete and FactorDB's CF is simply behind. Evidence beats a
+        // stale verdict; absence of evidence does not.
+        largestStands = factorStandsAsPrime(n, largest);
+        if (!largestStands) {
+          droppedCofactor = true;
           merged = merged.filter(f => f !== largest);
           addLog('E(' + n + '): dropped a ' + String(largest).length
             + '-digit unfactored cofactor that had been stored as a prime factor', 'warn');
@@ -10607,21 +10886,54 @@ function applyFdbResult(data, n, numberStr) {
   // re-check appeared to fix an entry while "Check all" did not (the bulk path
   // re-renders at the end, so the replay undid it immediately), and why pushing
   // seemed to resurrect the wrong status.
-  const provesFull = (() => {
-    if (!['FF','P','PRP'].includes(status)) return false;
-    if (!merged.length) return false;
+  const fdbSaysFull = ['FF','P','PRP'].includes(status);
+  // Do the factors now held multiply back to the whole number? (Asked of the digit
+  // counts first: the value is read as a number only when they agree.)
+  const multipliesOut = (() => {
+    if (!merged.length || !entry || !entry.val) return false;
     try {
       let prod = 1n;
       for (const f of merged) { const [b, x] = String(f).split('^'); prod *= BigInt(b) ** BigInt(x || 1); }
-      return prod === bigOfDecimal(entry.val);
+      return bigDigits(prod) === String(entry.val).length && prod === bigOfDecimal(entry.val);
     } catch(err) { logSwallowed('applyFdbResult/verifyFull', err); return false; }
+  })();
+  const provesFull = fdbSaysFull && multipliesOut;
+  // COMPLETE ON WHAT IS HELD HERE, while FactorDB has not said so.
+  //
+  // FactorDB's CF, C or U says what FACTORDB knows. An entry your own factors complete
+  // is complete whatever it knows: you found the last primes by ECM, or you added a
+  // large prime you had tested yourself, and FactorDB has not been told or has not
+  // caught up. The record is OURS and says FF; FactorDB's answer is kept beside it in
+  // `fdb`, so the entry reads "ahead of FactorDB" and its factors stay on offer for
+  // submission.
+  //
+  // It used to be written CF — and the import rebuilds every entry from its record
+  // straight afterwards, so a completed entry came back "partially factored" from the
+  // very check that should have left it alone. After the next Check data it was
+  // promoted again (its factors do multiply out), and so on, back and forth.
+  //
+  // Under CF the largest factor must stand as a prime, as above (a list of one never
+  // reached that test). Under C or U FactorDB has told us nothing about the factors,
+  // so an entry that was already complete stays complete; one that was not is
+  // completed only by a largest factor that stands.
+  const ownFull = (() => {
+    if (fdbSaysFull || !multipliesOut) return false;
+    const priorRec = n != null ? fdbCache[fdbKeyOf(n)] : null;
+    const wasFull = priorEntryStatus === 'full' || (!!priorRec && ['FF','P','PRP'].includes(priorRec.status));
+    if (status !== 'CF' && wasFull) return true;
+    if (largestStands !== null) return largestStands;
+    try {
+      const largest = merged.reduce((a, b) => parseFactorExpr(a).value > parseFactorExpr(b).value ? a : b);
+      return factorStandsAsPrime(n, largest);
+    } catch (err) { logSwallowed('applyFdbResult/ownFull', err); return false; }
   })();
   // Cache the VERIFIED status. An unproven FF is recorded as CF, so every path that
   // later reads the cache reaches the same conclusion the entry did. And FactorDB's C —
   // "composite, nothing known" — while your own factors are kept is CF: FactorDB has
   // simply not heard of them yet. Recorded as C, a push left those factors out, and
   // would have erased them from GitHub (the push guard caught 121 about to go).
-  const verifiedStatus = (['FF','P','PRP'].includes(status) && !provesFull) ? 'CF'
+  const verifiedStatus = ownFull ? 'FF'
+                       : (['FF','P','PRP'].includes(status) && !provesFull) ? 'CF'
                        : (status === 'C' && merged.length) ? 'CF'
                        // U while holding factors of our own: the record is OURS, and
                        // ours is CF. Kept as U, the sync payload sent it without its
@@ -10696,7 +11008,12 @@ function applyFdbResult(data, n, numberStr) {
       entry.factors  = merged;
       entry.cofactor = null;
       if (entry.status !== 'full' && entry.status !== 'partial') statusChanged = true;
+      // A full entry is left full — its own factors may complete it (ownFull, below,
+      // says whether they do) — except when its "last prime" was just removed as the
+      // cofactor it is: it went on reading FULLY FACTORED, two factors short, until
+      // something rebuilt it.
       if (entry.status !== 'full') entry.status = 'partial';
+      else if (droppedCofactor) { entry.status = 'partial'; statusChanged = true; }
       // NOT _fdbVerified. CF means "composite, partially factored" — FactorDB has
       // looked at the number but has NOT declared its listed factors prime, and it
       // may well be listing an unfactored cofactor among them. The flag is read as
@@ -10731,6 +11048,14 @@ function applyFdbResult(data, n, numberStr) {
       }
       // With factors of our own, 'partial' stays: it describes OUR knowledge
       // correctly. The _fdbUnknown flag carries the rest of the story.
+    }
+    // Complete on what is held here (see ownFull): full, and not FactorDB-verified.
+    if (ownFull) {
+      entry.factors  = merged;
+      entry.cofactor = null;
+      if (entry.status !== 'full') { entry.status = 'full'; statusChanged = true; invalidateNextRunCache(); invalidateCpuTotal(); }
+      entry._fdbVerified = false;
+      entry._fdbSaysFullButShort = false;
     }
   }
 
@@ -11397,9 +11722,14 @@ function checkStorageHeadroom() {
   return { chars: u.chars, lsChars: u.lsChars || 0, idbChars: u.idbChars || 0, free };
 }
 
-function showStorageWarning() {
+// `why`: what is wrong, when it is not a full localStorage. It was accepted and ignored —
+// a save refused because the values had not finished loading, and a write to IndexedDB
+// that kept failing, both said "localStorage full (0.03MB) … then clear cache": the
+// wrong cause, and for the first the wrong cure (the fix there is a reload).
+function showStorageWarning(why) {
   if (_storageWarningShown) return;
   _storageWarningShown = true;
+  if (why) { console.error(why); setStatus('⚠ ' + why, 'err'); return; }
   const used = Object.keys(localStorage).reduce((sum, k) => sum + localStorage.getItem(k).length, 0);
   const usedMB = (used / 1024 / 1024).toFixed(2);
   console.error('localStorage quota exceeded! Used: ' + usedMB + 'MB');
@@ -11656,6 +11986,8 @@ function canonicalFactor(parsed) {
 
 // A factor typed by hand is tested for primality up to this size (about 2 s at the top).
 const MANUAL_PRIMALITY_MAX_DIGITS = 1000;
+// A factor longer than this is shown wrapped inside its chip (see the modal).
+const FACTOR_CHIP_WRAP_DIGITS = 100;
 // What adding a typed factor does: { pieces } to store — the factor itself when it is
 // prime, its prime factors when it is composite and could be split — with { note } to
 // show, { ask } a question to confirm first, or { refuse } why not. `say(text)` shows
@@ -11666,9 +11998,12 @@ async function manualFactorPlan(factorStr, factorBig, remaining, say) {
   const baseBig = BigInt(base);
   const whole = remaining === factorBig;          // it would complete the entry
   if (base.length > MANUAL_PRIMALITY_MAX_DIGITS) {
-    return { pieces: [factorStr], ask: 'This ' + base.length.toLocaleString() + '-digit number divides, but it is too large to test for primality here.\n\n'
+    // `vouch`: the answer is your word that it is prime, and it is kept as that — see
+    // factorStandsAsPrime.
+    return { pieces: [factorStr], vouch: true, ask: 'This ' + base.length.toLocaleString() + '-digit number divides, but it is too large to test for primality here.\n\n'
       + 'If it is not prime, the entry will ' + (whole ? 'wrongly read as FULLY FACTORED' : 'list a composite as a prime factor')
-      + '. Add it only if you know it is prime (FactorDB says P or PRP).\n\nAdd it?' };
+      + '. Add it only if you know it is prime (your own test, or FactorDB says P or PRP).\n\n'
+      + 'Your yes is kept as your word for it: the factor then stays, also while FactorDB still answers "not fully factored".\n\nAdd it?' };
   }
   await say(base.length > 150 ? 'Testing ' + base.length + ' digits for primality…' : 'Verifying…');
   if (isProbablePrime(baseBig)) return { pieces: [factorStr] };
@@ -11762,6 +12097,14 @@ async function verifyAndAddFactor(n) {
       const big = parseFactorExpr(piece).value;
       commitKnownFactor(n, e, piece, rem, big, 'm', 'manual', 'Manual factor');
       rem /= big;
+    }
+    // A prime added on your word that completes the entry: the entry is marked verified
+    // complete, the same statement the integrity report offers. The history row ('m')
+    // says it too, but a row that already existed for this number keeps its first
+    // source — and about 2,000 entries have one from when FactorDB's cofactor was
+    // stored as a factor. Take it back with "clear" in the integrity report.
+    if (plan.vouch && e.status === 'full') {
+      try { markVerifiedComplete([n]); markDirty('completed entries'); } catch (err) { logSwallowed('manualAdd/vouch', err); }
     }
     input.value = '';
 
@@ -12539,6 +12882,12 @@ function openModal(n, loaded) {
         }
       }
     } catch (err) { logSwallowed('modal/foundAt', err); }
+    const ackComplete = (() => { try { return isVerifiedComplete(n); } catch (err) { logSwallowed('modal/ack', err); return false; } })();
+    const onYourWord = (f) => {
+      const base = String(f).split('^')[0];
+      if (base.length <= MANUAL_PRIMALITY_MAX_DIGITS) return false;
+      try { return ackComplete || factorProvenance(n, base) === 'm'; } catch (err) { logSwallowed('modal/vouch', err); return false; }
+    };
     const chips = primeFactors.map(f => {
       // If FDB confirmed FF for this entry, all listed factors are prime by definition
       const lbl = factorPrimalityLabel(f, allVerifiedPrime, fdbCache);
@@ -12565,7 +12914,11 @@ function openModal(n, loaded) {
                     : '<span class="prime-tag" title="Prime by Miller-Rabin here, not confirmed by FactorDB. The test is equally sound — this is where the factor was established, not how strongly. These are the factors that go into an FDB submission export.">PRIME</span>')
                 : lbl === 'prp'    ? '<span class="prime-tag" style="color:var(--purple)">PRP</span>'
                 : lbl === 'composite' ? '<span class="composite-tag">COMPOSITE?</span>'
-                : '<span class="prime-tag">LARGE</span>';
+                // Too large to test here, and kept as a prime on your word (see
+                // factorStandsAsPrime). It read "LARGE", the same as a factor nobody
+                // has said anything about.
+                : onYourWord(f) ? '<span class="prime-tag" style="color:var(--green)" title="Too large to test here. Kept as a prime on your word: you added it by hand, or marked this entry verified complete. A FactorDB answer of &quot;not fully factored&quot; leaves it in place.">PRIME · YOUR WORD</span>'
+                : '<span class="prime-tag" title="Too large to test for primality here.">LARGE</span>';
       const fdbUrl = `https://factordb.com/index.php?query=${encodeURIComponent(f)}`;
       // Per-factor provenance: who actually found this one. Comes from the
       // append-only discovery history, so it stays correct even when FactorDB
@@ -12609,7 +12962,13 @@ function openModal(n, loaded) {
         : `<span class="prime-tag" style="color:var(--green)" title="FactorDB does NOT have this factor — it is in the submission export. Found by ${foundText}.">YOURS</span>`;
       const dateTag = foundWhen
         ? `<span style="font-size:9px;color:var(--text-muted);margin-left:5px" title="Found by ${foundText}">${foundWhen}</span>` : '';
-      return `<a class="factor-chip" href="${fdbUrl}" target="_blank" rel="noopener" title="Open ${escHtml(f)} on FactorDB">${escHtml(f)} ${tag}${provTag}${dateTag}<span class="fdb-arrow">↗</span></a>`;
+      // A long factor wraps inside its chip, three lines high, and scrolls. On one line
+      // a 2,051-digit prime made a chip 15,000 pixels wide (a 41,943-digit one, 300,000):
+      // the window scrolled sideways and the tags sat at the far end of it.
+      const shown = String(f).length > FACTOR_CHIP_WRAP_DIGITS
+        ? `<span class="factor-digits" title="${String(f).length.toLocaleString()} digits">${escHtml(f)}</span>` : escHtml(f);
+      const chipTitle = String(f).length > FACTOR_CHIP_WRAP_DIGITS ? `Open this ${String(f).length.toLocaleString()}-digit factor on FactorDB` : `Open ${escHtml(f)} on FactorDB`;
+      return `<a class="factor-chip${String(f).length > FACTOR_CHIP_WRAP_DIGITS ? ' long' : ''}" href="${fdbUrl}" target="_blank" rel="noopener" title="${chipTitle}">${shown} ${tag}${provTag}${dateTag}<span class="fdb-arrow">↗</span></a>`;
     }).join('');
     const sourceNote = fdbLacks.length
       ? `— ${fdbLacks.length} of ${primeFactors.length} not on FactorDB yet (green), in the next submission export`
@@ -12816,18 +13175,33 @@ function recordCalibSample(ratio, tag) {
   saveCalib(c);
   return true;
 }
-// Union local + remote samples, dedup by (timestamp, ratio, tag), keep newest.
+// Local and remote samples as one list, the newest kept. A sample is [ratio, tag, second]
+// and has no other identity — and one import records hundreds within a second from the
+// same worker file, many with the same rounded ratio. So equal samples are counted, not
+// collapsed: each as often as the list that has it most. (Collapsed, a pull turned 300
+// samples into 279 — and a browser that had only pulled then pushed meta.json to
+// "change" them.) Merging the same list again still changes nothing, and the order is
+// one every browser arrives at — by second, then ratio, then tag — so two browsers
+// holding the same samples write the same file.
+function mergedCalibSamples(localSamples, remoteSamples) {
+  const tally = (list) => {
+    const m = new Map();
+    for (const s of list || []) {
+      if (!Array.isArray(s) || s.length < 1) continue;
+      const row = [s[0], s[1] || '?', s[2] || 0], k = row[2] + '|' + row[0] + '|' + row[1];
+      const had = m.get(k);
+      if (had) had.n++; else m.set(k, { row, n: 1 });
+    }
+    return m;
+  };
+  const all = tally(localSamples);
+  for (const [k, t] of tally(remoteSamples)) { const had = all.get(k); if (!had) all.set(k, t); else if (t.n > had.n) had.n = t.n; }
+  const merged = [];
+  for (const { row, n } of all.values()) for (let i = 0; i < n; i++) merged.push(row.slice());
+  return merged.sort((a, b) => (a[2] - b[2]) || (a[0] - b[0]) || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)).slice(-CALIB_MAX_SAMPLES);
+}
 function mergeCalibSamples(remoteSamples) {
-  const c = loadCalib();
-  const seen = new Map();
-  for (const s of [...(c.s || []), ...(remoteSamples || [])]) {
-    if (!Array.isArray(s) || s.length < 1) continue;
-    const ratio = s[0], tag = s[1] || '?', ts = s[2] || 0;
-    seen.set(ts + '|' + ratio + '|' + tag, [ratio, tag, ts]);
-  }
-  const merged = Array.from(seen.values())
-    .sort((a, b) => (a[2] || 0) - (b[2] || 0))
-    .slice(-CALIB_MAX_SAMPLES);
+  const merged = mergedCalibSamples(loadCalib().s, remoteSamples);
   saveCalib({ s: merged });
   return merged.length;
 }
@@ -14696,7 +15070,9 @@ function acknowledgeListedComplete(ns) {
     + 'Use this only for entries you have confirmed fully factored on FactorDB but whose\n'
     + 'missing prime is too large for this app to verify locally.\n\n'
     + 'It suppresses ONLY the "factors fall short" finding. Every other integrity\n'
-    + 'check still applies to these entries, and the count stays visible in the report.')) return;
+    + 'check still applies to these entries, and the count stays visible in the report.\n\n'
+    + 'It is also your word for the entry\'s large prime: a later FactorDB answer of\n'
+    + '"not fully factored" then leaves that prime in place.')) return;
   const total = markVerifiedComplete(ns);
   markDirty('completed entries');
   addLog('Marked ' + ns.length + ' entr' + (ns.length === 1 ? 'y' : 'ies') + ' as externally verified complete (' + total + ' total)', 'ok');
@@ -14944,9 +15320,9 @@ async function runDataIntegrityCheck(onProgress) {
 // A base that does not divide at all is dropped: keeping a factor that provably
 // does not divide is the worse of the two errors, and step 1 removes those anyway.
 function clampExponentsToValue(list, valStr) {
-  const v = bigOfDecimal(valStr);
-  if (v == null) return { factors: list || [], clamped: 0, dropped: 0 };
-  if (v <= 1n) return { factors: list || [], clamped: 0, dropped: 0 };
+  const vs = String(valStr);
+  if (!/^\d+$/.test(vs)) return { factors: list || [], clamped: 0, dropped: 0 };
+  if (/^0*[01]$/.test(vs)) return { factors: list || [], clamped: 0, dropped: 0 };
   const out = []; let clamped = 0, dropped = 0;
   // A factor equal to the WHOLE NUMBER, when other factors are present.
   //
@@ -14961,23 +15337,70 @@ function clampExponentsToValue(list, valStr) {
   // gives it away, since a real cofactor shares no factors with them. The product
   // of such a list is E(n) times the small primes, so the entry claims far more
   // than the number contains.
-  const others = (list || []).filter(f => String(f).split('^')[0] !== String(valStr));
+  const others = (list || []).filter(f => String(f).split('^')[0] !== vs);
   const selfWithSiblings = others.length < (list || []).length && others.length > 0;
+
+  // WITHOUT READING THE VALUE AS A NUMBER.
+  //
+  // "How many times does p divide E(n)?" was asked of E(n) itself, so every call
+  // began by converting its 50,000 digits — 8 ms a time in Firefox. A FactorDB check
+  // of all 17,499 entries calls this once per entry: 141 of the import's 175 seconds
+  // went on those conversions.
+  //
+  // The digits answer it directly. Take E(n) modulo the product M of everything
+  // claimed (one pass over the digits, decimalMod): p^k divides E(n) exactly when it
+  // divides that remainder, because p^k divides M. A factor too large for that — a
+  // prime cofactor of thousands of digits, or an exponent in the thousands — takes
+  // the long way, as before, and only then is the number built.
+  const CLAIM_MAX_DIGITS = 1000;                 // one claim: base digits x exponent
+  const GROUP_MAX_DIGITS = 2400;                 // one modulus
+  const rows = [];
   for (const f of (list || [])) {
     const s = String(f);
     const m = /^(\d+)\^(\d+)$/.exec(s);
     const base = m ? m[1] : s;
     const claimed = m ? parseInt(m[2]) : 1;
-    let b;
-    try { b = BigInt(base); } catch (e) { out.push(s); continue; }
-    if (b <= 1n) { out.push(s); continue; }
-    if (selfWithSiblings && base === String(valStr)) { dropped++; continue; }
+    let b = null;
+    try { b = BigInt(base); } catch (e) { rows.push({ s, keep: true }); continue; }
+    if (b <= 1n) { rows.push({ s, keep: true }); continue; }
+    if (selfWithSiblings && base === vs) { rows.push({ s, drop: true }); continue; }
+    rows.push({ s, base, b, claimed, quick: base.length * Math.max(1, claimed) <= CLAIM_MAX_DIGITS });
+  }
+  // The remainders: the quick claims in groups, each group one modulus.
+  let group = [], groupDigits = 0;
+  const settle = () => {
+    if (!group.length) return;
+    let M = 1n;
+    for (const r of group) M *= r.b ** BigInt(r.claimed);
+    const R = M > 1n ? decimalMod(vs, M) : 0n;
+    for (const r of group) r.rem = R;
+    group = []; groupDigits = 0;
+  };
+  for (const r of rows) {
+    if (!r.quick) continue;
+    const d = r.base.length * Math.max(1, r.claimed);
+    if (groupDigits + d > GROUP_MAX_DIGITS) settle();
+    group.push(r); groupDigits += d;
+  }
+  settle();
+  let v;                                          // E(n) as a number: built only if a claim needs it
+  for (const r of rows) {
+    if (r.keep) { out.push(r.s); continue; }
+    if (r.drop) { dropped++; continue; }
     // Stop as soon as the claim is matched — no need to know how far past it goes.
-    let k = 0, r = v;
-    while (k < claimed && r % b === 0n) { r /= b; k++; }
+    let k = 0;
+    if (r.quick) {
+      let p = r.b;
+      while (k < r.claimed && r.rem % p === 0n) { k++; p *= r.b; }
+    } else {
+      if (v === undefined) v = bigOfDecimal(vs);
+      if (v == null) { out.push(r.s); continue; }
+      let q = v;
+      while (k < r.claimed && q % r.b === 0n) { q /= r.b; k++; }
+    }
     if (k === 0) { dropped++; continue; }
-    if (k < claimed) clamped++;
-    out.push(k === 1 ? base : base + '^' + k);
+    if (k < r.claimed) clamped++;
+    out.push(k === 1 ? r.base : r.base + '^' + k);
   }
   return { factors: out, clamped, dropped };
 }
@@ -15043,9 +15466,10 @@ async function _fixIntegrityIssues(scan) {
     const e = entryByN(it.n); if (!e) continue;
     const rec = fdbCache[fdbKeyOf(e.n)];
     if (!rec || !['C', 'CF'].includes(rec.status)) continue;   // re-verify, never trust the scan
+    // ...unless it stands as a prime: tested (up to 1,000 digits), or on your word.
     const keep = (e.factors || []).filter(f => {
       const b = String(f).split('^')[0];
-      return !(/^\d+$/.test(b) && b.length > PRIMALITY_SCAN_MAX_DIGITS);
+      return !(/^\d+$/.test(b) && b.length > PRIMALITY_SCAN_MAX_DIGITS) || factorStandsAsPrime(e.n, f);
     });
     if (keep.length === (e.factors || []).length) {
       // Nothing oversized to blame — the contradiction is real but not locatable
@@ -15769,6 +16193,9 @@ async function _applySieveFindings() {
   const ns = [...new Set(findings.map(f => f.n))];
   if (valuesMissing(ns)) await needValues(ns, 'recording the sieve findings');
   let applied = 0, rejected = 0;
+  // The discovery history is written once for all the findings, not once per factor.
+  const releaseHistory = holdHistorySaves();
+  try {
   for (const f of findings) {
     const e = entryByN(f.n);
     if (!e || !e.val) continue;
@@ -15818,6 +16245,7 @@ async function _applySieveFindings() {
       status: e.status === 'full' ? 'FF' : 'CF', factors: e.factors,
       timestamp: Date.now(), source: 'sieve', n: f.n };
   }
+  } finally { releaseHistory(); }
   saveFDBCache(fdbCache);
   markDirty('sieve findings');
   _pendingSieve = null;
