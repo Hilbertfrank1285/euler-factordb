@@ -4897,6 +4897,19 @@ function ghEcmApiBase() {
 // Merge an ECM payload (from results_ecm.json) into local storage. For each entry,
 // dedup attempts by method+B1; when two match, keep the HIGHER curve count (so
 // resumed/extended runs accumulate rather than getting lost). Returns merged map.
+// PURE: how many of a row's curves are known ONLY AS A NUMBER — counted, with no sigma
+// to tell them apart. A row's count is these plus its sigmas:
+//   "74", no sigmas            74 counted only   (a record of earlier work)
+//   "123", 123 sigmas           0                (every curve came from a log)
+//   "124", 50 sigmas           74                (the record, plus 50 from a log)
+// Curves with a sigma are recognised when they come round again; counted-only curves
+// cannot be, so a log's new curves are never taken to be among them.
+// For the IMPORT only, where the row is the stored one, sigmas and all. Not for the
+// merges: they also meet rows whose sigmas were left out (see mergeEcmInto).
+function countedOnly(curves, sigmaCount) {
+  return Math.max(0, (parseInt(curves) || 0) - (sigmaCount || 0));
+}
+
 // Enforce the ECM/P±1 invariant on a list of attempts: any attempt with sigmas (or
 // curves > 1) is ECM. Returns a corrected, deduped list. Used on every pull/merge so
 // bad data coming back from GitHub is repaired, not re-imported.
@@ -4976,6 +4989,13 @@ function mergeEcmInto(local, remoteEcm) {
         const u = new Set(hs); for (const s of as) u.add(s);
         hit.sigmas = unionInOneOrder(hs, as, u);
         if ((a.xs && a.xs.length) || (hit.xs && hit.xs.length)) hit.xs = unionInOneOrder(hit.xs || [], a.xs || []);
+        // The LARGER TOTAL — not the counted-only parts and the sigmas added up, as the
+        // import does (see countedOnly). A merge cannot tell a row with no sigmas that
+        // is a bare record ("74 curves") from one whose sigmas were LEFT OUT: the copy
+        // of GitHub the push guard checks against is kept compact, counts only, and
+        // adding there made every one of 21,377 rows read as "GitHub has twice the
+        // curves" — every push stopped. (Tried on 1 Dec; caught by the malformed-file
+        // run before it went anywhere.)
         hit.curves = String(Math.max(u.size, parseInt(hit.curves)||0, parseInt(a.curves)||0));
       } else {
         const hc = parseInt(hit.curves) || 0, ac = parseInt(a.curves) || 0;
@@ -7658,14 +7678,21 @@ function completionOdds(cofactorDigits, factorDigits, clearedDigits) {
 // Falls back to the exact decimal cofactor only on the rare path where the product
 // cannot be formed, so a malformed factor list never produces a wrong expression.
 function ecmInputFor(e) {
+  const parts = ecmInputParts(e);
+  return parts ? parts.join('') : null;
+}
+// The same line IN PIECES: [E(n)] or [E(n), "/PRODUCT"]. The export writes its numbers
+// files from these, so the 50,000 digits of E(n) are the string the page already holds
+// — never a second copy with "/PRODUCT" on the end (see numbersParts in the export).
+function ecmInputParts(e) {
   if (!e || !e.val) return null;
   const fs = (e.factors || []).filter(f => f && f !== '1');
-  if (!fs.length) return e.val;
+  if (!fs.length) return [e.val];
   let product = null;
   try { product = factorProduct(fs); } catch (_) { product = null; }
-  if (typeof product === 'bigint' && product > 1n) return e.val + '/' + product.toString();
+  if (typeof product === 'bigint' && product > 1n) return [e.val, '/' + product.toString()];
   const cof = getCofactor(e);
-  return cof ? cof.str : e.val;
+  return [cof ? cof.str : e.val];
 }
 
 // ══ Queued work: what your machines are running, so contributors plan around it ══
@@ -8128,7 +8155,7 @@ async function exportNextRuns() {
   for (const r of top) {
     let v = cofValCache.get(r.n);
     if (v === undefined) {
-      v = ecmInputFor(r.entry);
+      v = ecmInputParts(r.entry);      // pieces, never joined: see numbersParts
       cofValCache.set(r.n, v);
     }
     r.val = v;
@@ -8272,8 +8299,19 @@ async function exportNextRuns() {
   // {name, text} — a numbers file's text is a FUNCTION, called when its turn to download
   // comes: those files are the numbers themselves (696 MB for 10,000 runs), and written
   // out all at once they sat in memory next to the 1.1 GB of values they were made from.
+  //
+  // And it is a LIST OF PIECES, which the download writes one after another, never one
+  // string. Joined into a string, every "E(n)/PRODUCT" line became a second copy of
+  // E(n)'s digits, and each file a third: measured in Firefox, a 20,000-run export took
+  // the page to 3.5 GB (and Firefox's main process to 2.1 GB), and on a computer with
+  // 8 GB the tab was lost before the files were written. The pieces are the value
+  // strings the page already holds.
   const filesToDownload = [];
-  const numbersText = (runs) => () => runs.map(r => r.val).join(EOL) + EOL;
+  const numbersParts = (runs) => () => {
+    const parts = [];
+    for (const r of runs) { if (r.val) for (const piece of r.val) parts.push(piece); parts.push(EOL); }
+    return parts;
+  };
   const multi = totalCores > 1 || coresPerMachine.length > 1;
 
   if (!multi) {
@@ -8284,7 +8322,7 @@ async function exportNextRuns() {
     coreRuns[0].forEach((r, i) => lines.push(...runLinesFor(r, (i+1)+'/'+coreRuns[0].length, coreRuns[0].length, importFile, numbersFile, i)));
     // Numbers file uses the platform's own line ending — a CRLF numbers file read
     // by `sed` on Linux yields a trailing \r that becomes part of the number.
-    filesToDownload.push({ name: numbersFile, text: numbersText(coreRuns[0]) });
+    filesToDownload.push({ name: numbersFile, text: numbersParts(coreRuns[0]) });
     filesToDownload.push({
       name: 'ecm_runs' + ext,
       text: isSh ? singleShText(lines, importFile, coreRuns[0])
@@ -8391,7 +8429,7 @@ async function exportNextRuns() {
           w.push('echo Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app.');
           w.push('pause'); // keeps the window open; pointless (and blocking) for a detached Linux run
         }
-        filesToDownload.push({ name: numbersFile, text: numbersText(myRuns) });
+        filesToDownload.push({ name: numbersFile, text: numbersParts(myRuns) });
         filesToDownload.push({ name: 'ecm_worker_m' + machine + '_c' + lc + ext, text: w.join(EOL) + EOL });
       });
     });
@@ -8858,8 +8896,10 @@ async function _importFDBResults(file) {
     + (skipped ? '\n' + skipped + ' skipped (unreadable or no status).' : ''));
 }
 
+// `text` is a string, or a list of strings written one after another (a large file is
+// handed over in pieces so it never has to exist as one string).
 function downloadText(filename, text) {
-  const blob = new Blob([text], { type: 'text/plain' });
+  const blob = new Blob(Array.isArray(text) ? text : [text], { type: 'text/plain' });
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
   a.href = url; a.download = filename; a.click();
@@ -10136,10 +10176,28 @@ async function _processEcmLogText(text, sourceLabel, opts) {
           existing.sigmas = Array.from(seen);
           if (fresh && fresh.length) existing.xs = Array.from(new Set([...(existing.xs || []), ...fresh]));
           seenGrew = seen.size > before; // did this block add real new work?
-          // If we have sigma tracking, curves = unique sigmas seen (more accurate than
-          // the run-counter). Keep the larger of (sigma count, recorded curves) so a
-          // prior sigma-less import isn't reduced.
-          existing.curves = String(Math.max(seen.size, parseInt(existing.curves) || 0, before));
+          // The count is the curves known by their sigma PLUS the curves known only as
+          // a number (see countedOnly): the new sigmas are added to it.
+          //
+          // It used to be the LARGER of the two — "so a prior sigma-less import isn't
+          // reduced". But a count with no sigmas is not this log imported earlier; it
+          // is other work: 9,216 rows in the real data are your own earlier record
+          // ("74 curves at B1=11000"), and the planner asks for 50 more on top. The
+          // server ran them, the import said "1 ECM run (50 curves)", and the row
+          // stayed at 74 — so the next export asked for the same 50 again. Seventeen
+          // rows had already gone that way (1,066 curves, by the data's own history on
+          // GitHub: eight read "74" with 50 sigmas, nine "100" with 100 — their 74
+          // swallowed), and of the batch out on 1 Dec, 3,654 runs — 206,463 curves,
+          // 18% of it — would have.
+          //
+          // Reading the same log twice still adds nothing: its sigmas are already held.
+          //
+          // A row THIS function made (source 'log' — set here and nowhere else) holds
+          // nothing but curves read from logs, so a curve it counts without a sigma
+          // (22 rows have one, from a log cut off mid-line) may be the same curve read
+          // again from the file as it grew: there the larger still stands.
+          const bare = existing.source === 'log' ? 0 : countedOnly(curvesBefore, before);
+          existing.curves = String(Math.max(bare + seen.size, curvesBefore));
         } else {
           // No sigmas in this log: fall back to max of run-counts (can't safely sum).
           // A P±1 run has no count ('' when it is first recorded): reading its file again
