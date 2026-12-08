@@ -4232,8 +4232,8 @@ function ecmDefaultB2(b1) {
 function pm1DefaultB2(b1) { return 0.1072 * Math.pow(b1, 1.7103); }
 
 // ECM_TABLE's expected curves for a d-digit factor at the level's own B1 (log-space
-// interpolation). The table is GMP-ECM's own estimate; see ecmCurveProb for where
-// measurement replaces it.
+// interpolation). The table is GMP-ECM's own estimate; see ecmCurveProb for how it
+// was checked against real runs.
 function ecmTableCurves(d) {
   const T = ECM_TABLE;
   if (d <= T[0].d) {
@@ -4307,41 +4307,37 @@ const B1EFF_MEMO_MAX = 200000;
 
 // The chance that ONE curve at B1 (GMP-ECM's default B2) finds a d-digit factor.
 //
-// Two sources, joined:
-//   d ≤ 30  MEASURED. Real GMP-ECM 7.0.5 (-param 0, as it runs on these numbers) on
-//           thousands of numbers with a known random prime factor: 15 digits at
-//           B1=11,000 (3,000 curves), 20 digits at 11,000 / 50,000 / 250,000
-//           (12,000 / 4,000 / 2,000 curves), 25 digits at 50,000 / 1,000,000 (6,000 /
-//           400), 30 digits at 1,000,000 (6,000 numbers with two targets each, on
-//           the owner's machine). The stage-1 + stage-2 model with K = 6.3 and a
-//           factor 1.14 fits all seven within ±10% (tests.js holds the counts).
-//           GMP-ECM's own estimate — and ECM_TABLE, which comes from it — runs
-//           21–35% optimistic at every size measured: 74 curves at B1=11,000 for 20
-//           digits measures as 105, 214 at 50,000 for 25 digits as 299, and at 30
-//           digits the table's figure sits outside the measurement's 95% band.
-//   d ≥ 35  ECM_TABLE, GMP-ECM's estimate, with the B1 ratio of the same model
-//           (K = 22.7, fitted to its tables: within ±3% of its own cross-B1 ratios).
-//           MEASURED at 35 digits, B1=3,000,000 (4,000 numbers, two targets each, on
-//           the owner's machine): 36 finds against the table's 28 — the table is
-//           inside the 95% band, and the small-size model (18 finds) and a table
-//           scaled by the 0.75 seen below 30 (22) are both outside it. So the
-//           optimism measured at 20–30 digits does NOT carry on here; the table is
-//           used as it stands. Above 35 digits nothing has been measured.
-//   30–35   a log-linear blend of the two.
+// ECM_TABLE (GMP-ECM's own expected-curve counts) at every size, with the B1 ratio of
+// the stage-1 + stage-2 model (K = 22.7, fitted to GMP-ECM's tables: within ±3% of its
+// own cross-B1 ratios).
+//
+// Until 8 December 2026 the sizes up to 30 digits used a separate
+// "measured" model instead (K = 6.3, factor 1.14), which put a full 20-digit level at
+// 104 curves and a full 25-digit level at 299, against the table's 74 and 214. That
+// made every number that had already had the standard 214 curves at B1=50,000 show
+// its 25-digit level as only 51% done, with "run 77 more" as its best next run.
+//
+// Re-measured on 8 December 2026 with real GMP-ECM 7.0.5, sigma=0 curves, default B2,
+// on numbers p*q with a known prime p, each run until p was found. p was spread
+// LOG-uniformly over the whole d-digit range, which is how the prime factors of a
+// number are distributed:
+//     20 digits, B1=11,000:  396 primes, 27,380 curves ->  69 curves per find (95% band 63–77)
+//     25 digits, B1=50,000:  151 primes, 33,342 curves -> 225 curves per find (95% band 194–269)
+// The table's 74 and 214 are inside both bands; 104 and 299 are outside them.
+// GMP-ECM's own probability function, averaged over the same spread of sizes, also
+// gives 212 at 25 digits and 427 at 30 (B1=250,000). Why the earlier measurement came
+// out higher is NOT established (its code is not in this repository). A likely part:
+// test primes picked uniformly among the d-digit NUMBERS sit three times in four in
+// the top half of the size range, where a factor is harder to find (GMP-ECM's function
+// gives 232 for such primes at 25 digits), and 6,000 curves at 25 digits is only about
+// twenty finds. Not re-measured here: 30 digits and above.
 // Memoised on (d, B1): the planner evaluates it for every entry and level.
-const ECM_SMALL_K = 6.3, ECM_SMALL_C = 1.14;
 function ecmCurveProb(d, B1) {
   if (!(d > 0) || !B1 || B1 <= 1) return 0;
   const key = d + '|' + B1;
   const hit = _b1EffMemo.get(key);
   if (hit !== undefined) return hit;
-  const small = () => ECM_SMALL_C * semiSmoothProb(d * Math.log(10) - Math.log(ECM_SMALL_K), B1, ecmDefaultB2(B1));
-  const table = () => _ecmB1EfficiencyRaw(d, B1) / ecmTableCurves(d);
-  let v;
-  if (d <= 30) v = small();
-  else if (d >= 35) v = table();
-  else { const t = (d - 30) / 5, a = small(), b = table(); v = (a > 0 && b > 0) ? Math.exp(Math.log(a) * (1 - t) + Math.log(b) * t) : (b || a); }
-  v = Math.min(v, 1);
+  const v = Math.min(_ecmB1EfficiencyRaw(d, B1) / ecmTableCurves(d), 1);
   if (_b1EffMemo.size >= B1EFF_MEMO_MAX) _b1EffMemo.clear();
   _b1EffMemo.set(key, v);
   return v;
