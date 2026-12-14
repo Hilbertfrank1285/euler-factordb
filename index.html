@@ -1595,7 +1595,7 @@ const CHANGELOG_KEY  = 'eulerFDB_changelog_v1';
 const ECM_KEY        = 'eulerFDB_ecm_v1';
 // Persisted cache of EXACT cofactor digit counts, keyed by n. Pure function of
 // (value, factors) — computed once (BigInt division), then shared across every
-// device/session via results.json, so a cache-clear or fresh browser never has to
+// device/session via the synced data (data/ on GitHub), so a cache-clear or fresh browser never has to
 // recompute it from scratch. See loadCofDigitsCache/saveCofDigitsCache below.
 const COFDIG_KEY      = 'eulerFDB_cofDigits_v1';
 
@@ -1972,8 +1972,8 @@ function migrateRedundantComposites() {
 // decimal form (from before sigma hashing existed) down to the compact form.
 // Critical that this runs on EVERY device, not just wherever the fix was first
 // deployed — the fix itself only hashes sigmas parsed from a NEW log going
-// forward; it does nothing for data that's already sitting in results_ecm.json
-// on GitHub or already loaded locally. Without this migration, "Clear all local
+// forward; it does nothing for data that's already sitting in the synced runs
+// (data/ecm-*.json) on GitHub or already loaded locally. Without this migration, "Clear all local
 // data" only empties storage momentarily — the very next automatic pull on
 // reload brings the same full-size raw sigmas straight back down from GitHub,
 // hitting the same quota wall again immediately, which is why clearing alone
@@ -2292,7 +2292,7 @@ function saveECM(d) {
 // Purely derived data (a function of the entry's value + factor list) — losing it
 // just means recomputing, so it's persisted QUIETLY: no markDirty(), no auto-push
 // triggered on its own. It rides along on whatever real save/push already happens
-// next, and gets included in the results.json payload so every device benefits.
+// next, and gets included in the synced data (data/ on GitHub) so every device benefits.
 let _cofDigCache = null;
 function loadCofDigitsCache() {
   if (_cofDigCache) return _cofDigCache;
@@ -2502,7 +2502,7 @@ function saveChangelog(c) {
 function addChangelogEntry(n, type, detail) {
   const log = loadChangelog();
   // Store only n, type, ts — strip detail (may contain large factor strings)
-  // Detail goes to results.json via changelog sync
+  // Detail goes to the synced data (data/meta.json) via changelog sync
   log.unshift({ n, type, detail: detail ? String(detail).slice(0, 100) : '', ts: Date.now() });
   saveChangelog(log.slice(0, 100)); // cap at 100 entries in localStorage
 }
@@ -3012,7 +3012,7 @@ let currentPage  = 1;
 let activeFilter = 'all';
 let searchQuery  = '';
 // fdbFactors: in-memory only (factors/cofactors) — NOT in localStorage
-// Populated from results.json pull and from live FDB queries
+// Populated from the pull of the synced data and from live FDB queries
 const fdbFactors = {};
 
 // fdbCache starts empty — loaded AFTER eulerValues so number-string keys can be rebuilt
@@ -4126,6 +4126,13 @@ function qualifiesForEcmPriority(entry, rec) {
 // fallback for values outside it, but the clamp happened upstream, so the fallback
 // never fired.
 const ECM_MIN_LEVEL = 10;
+// The least a run is charged when runs are ranked by value per CPU-second: what starting
+// one costs — GMP-ECM's own start, about 2 ms, or 6 ms through the worker's pipeline
+// (measured 14 Dec 2026), rounded up. It was 1 second, meant only to keep a zero away
+// from the division: no live plan has a run under a second, but on a small number it
+// charged a 0.02 s P-1 run fifty times its price, and an ECM run worth a tenth as much
+// per real second was planned in its place.
+const RUN_MIN_SEC = 0.01;
 
 // The ECM levels the app works in, low to high.
 //
@@ -4790,9 +4797,12 @@ function _pm1ProbabilityRaw(digits, B1, B2, method = 'P-1') {
 // No P+1 run: A. No P−1 run: ½B + ½C ≈ the run's full figure. Both at the same bounds:
 // A + ½C(1−A) — the P+1 run adds only its p+1 half, as before.
 function pmCoverage(d, pm, pp) {
-  const A = pm ? pm1Probability(d, pm.b1, pm.b2, 'P-1') : 0;
-  const B = pp ? pm1Probability(d, pp.b1, pp.b2, 'P-1') : 0;
-  const C = pp ? pm1Probability(d, pp.b1, pp.b2, 'P+1') : 0;
+  return pmCoverageOf(pm ? pm1Probability(d, pm.b1, pm.b2, 'P-1') : 0,
+                      pp ? pm1Probability(d, pp.b1, pp.b2, 'P-1') : 0,
+                      pp ? pm1Probability(d, pp.b1, pp.b2, 'P+1') : 0);
+}
+// The same, from the three odds (A, B, C above) — for the planner, which has them.
+function pmCoverageOf(A, B, C) {
   return Math.min(1, 0.5 * Math.max(A, B) + 0.5 * (A + C - A * C));
 }
 
@@ -5075,7 +5085,7 @@ function ghHeaders() {
 }
 
 
-// Merge an ECM payload (from results_ecm.json) into local storage. For each entry,
+// Merge an ECM payload (the synced runs, data/ecm-*.json) into local storage. For each entry,
 // dedup attempts by method+B1; when two match, keep the HIGHER curve count (so
 // resumed/extended runs accumulate rather than getting lost). Returns merged map.
 // PURE: how many of a row's curves are known ONLY AS A NUMBER — counted, with no sigma
@@ -5357,7 +5367,7 @@ function buildSyncPayload() {
     const n      = parseInt(nStr);
     const num    = fdbKeyOf(n);
     // Decode here — v.status/v.factors are in the LOCAL, compact, localStorage-
-    // only encoding (short status codes, base-36 factors). results.json is a
+    // only encoding (short status codes, base-36 factors). The synced data is a
     // shared, cross-device format that other code (mergeSyncPayload) expects in
     // the full, original representation — this encoding must never leak into
     // it, or a pull would try to merge short codes against decoded local data.
@@ -5660,7 +5670,7 @@ function mergeSyncPayload(remote) {
     addLog(`Note: the data on GitHub is schema v${remoteVersion} (current is v${SCHEMA_VERSION}). Pulling and upgrading on next push.`, '');
   }
   // FDB cache: both local and remote are number-string keyed
-  // Remote (results.json) is now n-keyed — convert to number-string keys using eulerValues
+  // Remote (the synced data) is now n-keyed — convert to number-string keys using eulerValues
   const localCache  = loadFDBCache();
   const rawRemote   = remote.fdbCache || {};
   // Convert remote n-keyed → number-string keyed
@@ -8377,7 +8387,7 @@ async function exportNextRuns() {
       + 'option 2 will produce a much shorter and very different list.', '1', RANK_ANSWER,
       'Answer 1 (factors found) or 2 (completing a number).') || '1').trim());
 
-  const eff = r => (r.gain / Math.max(r.cpuTime, 1))
+  const eff = r => (r.gain / Math.max(r.cpuTime, RUN_MIN_SEC))
     * (r.fdbUnknown ? FDB_WEIGHT : 1)
     // targetDigits is the level this run REACHES, so on success everything below it
     // has been excluded — which is exactly the conditioning completionOdds wants.
@@ -9124,7 +9134,7 @@ async function _importFDBResults(file) {
   catch(e) {
     alert('Could not read that file as JSON: ' + e.message
       + (/end of|unexpected end|Unterminated/i.test(e.message) ? '\n\nThe file looks cut off — a run stopped while saving it. '
-        + 'Repair it with  py repair_json.py ' + (file.name || 'the-file.json') + '  then re-run the check with --resume.' : ''));
+        + 'Mend it with  py euler.py repair ' + (file.name || 'the-file.json') + '  and import it again — or re-run the check with --resume, which mends it first.' : ''));
     return;
   }
 
@@ -9662,7 +9672,7 @@ function createSubmission() {
   if (done) done.innerHTML = '<div class="sub-next"><strong>Two steps left:</strong> GitHub\'s new-issue page has opened in a new tab, '
     + 'filled in (<a href="' + escHtml(url) + '" target="_blank" rel="noopener">open it again</a>). Drag the file just downloaded — <code>'
     + escHtml(submissionFileName(sub)) + '</code> — into its last box, and press <em>Submit new issue</em>. '
-    + 'No GitHub account? E-mail the file to the owner instead.</div>';
+    + 'No GitHub account? Making one is free, at <a href="https://github.com/signup" target="_blank" rel="noopener">github.com/signup</a>.</div>';
 }
 
 let _reviewing = null;
@@ -12280,7 +12290,7 @@ function collapseFactorPowers(list) {
 
 // Canonical factor ordering — ascending by numeric value (handles "5^3" style
 // expressions too). Applied wherever entry.factors is WRITTEN, so the stored data
-// itself (and therefore results.json / results_ecm.json, CSV export, FDB
+// itself (and therefore the synced data in data/, CSV export, FDB
 // submission, changelog, etc.) is sorted low→high — not just re-sorted at each
 // display site. Falls back to string length if something is unparsable.
 function sortFactorsAsc(list) {
@@ -12832,7 +12842,7 @@ function getNextRunForEntry(e) {
   if (digits) {
     try {
       const recs = planForEntry(e.n, digits, loadECM()[String(e.n)] || [], sieveDepthDigits(e.n));
-      if (recs && recs.length) rec = recs[0]; // list is sorted fastest-first
+      if (recs && recs.length) rec = recs[0]; // the plan's first run
     } catch(err) { console.warn('getNextRunForEntry error E(' + e.n + '):', err.message); }
   }
   _nextRunCache.set(e.n, rec);
@@ -13990,62 +14000,101 @@ function recommendNextRun(digits, attempts, provenDigits) {
   const coverageP = {};
   for (const d of levels) coverageP[d] = ecmProbForDigit(d, ecmAttempts);
 
-  const candidates = [];
+  // ── What a run is worth (14 Dec 2026) ──
+  //
+  // A run is worth the factors it finds that nothing else finds. At each level d,
+  //   covered(d) = 1 − (1 − ECM's coverage) · (1 − P±1's coverage),
+  // and a run's gain is the sum over the levels of P(a d-digit factor exists) × what
+  // it adds to covered(d) — for ECM and P±1 alike, at EVERY level. (An ECM run used to
+  // be credited at its own level only, though its curves find factors above and below
+  // it too, while a P±1 run was credited at all of them.)
+  //
+  // An entry's plan is a SEQUENCE: its second run is valued as if the first were made,
+  // its third as if both were (planInOrder, at the end). The three used to be valued
+  // each against the runs already made, as alternatives — but the export puts all three
+  // in one batch, so each was credited with factors the others find. Cheap P±1 runs made
+  // it show: on a fresh 20,000-digit number a first P+1 at 50k was credited a 36%
+  // chance of a find, of which 3.9% is left once the P-1 run beside it is made, and it
+  // headed the plans. A run the export leaves out does not make the ones after it wrong,
+  // only valued a little low.
+  //
+  // The state a run is valued against: ECM's coverage per level (`ecm`), and the best
+  // P-1 and P+1 runs (`pm`, `pp`) — those made, and in a plan those ahead of it.
+  // Per level, by position in `levels`: the chance a factor that size exists, and — for
+  // each bound this plan meets, fetched once — the odds of a P±1 run or an ECM curve.
+  // Fetched once because a plan values up to five runs three times over; asked of
+  // the memos each time, it cost 2.5× the planning time of the plans before.
+  const W = levels.map(d => pFactorExistsCalibrated(d, digits, provenDigits));
+  const _odds = new Map();
+  const pmOdds = (b, method) => {             // pm1Probability at bounds b, per level
+    const key = method + b.b1 + '|' + b.b2;
+    let v = _odds.get(key);
+    if (!v) _odds.set(key, v = levels.map(d => pm1Probability(d, b.b1, b.b2, method)));
+    return v;
+  };
+  const curveOdds = (b1) => {                 // one ECM curve at B1, per level
+    let v = _odds.get(b1);
+    if (!v) _odds.set(b1, v = levels.map(d => ecmCurveProb(d, b1)));
+    return v;
+  };
+  const _ecmSec = new Map();
+  const ecmSeconds = (b1, curves) => {
+    const key = b1 + '|' + curves;
+    let v = _ecmSec.get(key);
+    if (v === undefined) _ecmSec.set(key, v = estimateCpuSeconds('ECM', b1, null, curves, digits));
+    return v;
+  };
 
   // ECM strategy: walk UP the levels. Recommend the lowest not-yet-covered level
   // (completing it reaches ~63%), then up to two more as bigger options. This
   // naturally suggests 30d after 25d is done — cheap and high-value — instead of
-  // leaping to 55d+ which would take years.
-  let suggested = 0;
-  for (const d of levels) {
-    if (coverageP[d] >= COVERED) continue;          // this level effectively done
-    const b1       = optimalB1(d);
-    const pBefore  = coverageP[d];
-    const Copt     = ecmOptimalCurves(d);
-    // effective curves already done at this level (invert the probability model)
-    const haveEff  = Math.round(-Math.log(1 - Math.min(pBefore, 0.99)) * Copt);
-    const targetCv = Math.round(Copt);              // ~63% completion
-    const remaining = targetCv - haveEff;
-    // Batch up to at least 50 curves ONLY when there's a genuinely tiny leftover
-    // on an otherwise-LARGE level (e.g. "5 more curves needed out of 430 total for
-    // t30") — not whenever the level's own full target happens to be ≤50. The
-    // previous version applied Math.min(50, targetCv) unconditionally, which
-    // equals targetCv itself whenever targetCv≤50 — so a small level like t15
-    // (target 26) would always recommend the FULL 26 again regardless of
-    // progress, e.g. recommending "26 more" even after 7 of 26 were already done
-    // (should be 19 more). Now: only inflate to 50 when the level is genuinely
-    // large (>50) AND what's left is a small tail (<50); otherwise just recommend
-    // the actual remaining amount, however small — that's already correct and
-    // proportionate when the whole level is naturally small.
-    const addCurves = remaining <= 0
-      ? Math.min(50, targetCv)
-      : (targetCv > 50 && remaining < 50 ? 50 : remaining);
-    const pAfter   = ecmProbability(d, haveEff + addCurves, b1);
-    // The CALIBRATED prior, the same one cost-to-finish uses.
-    //
-    // Calibrating the model and then not telling the thing that decides what to
-    // run leaves the correction visible in a table and absent from every
-    // recommendation — the half that matters least. Both ECM and P±1 gains use it,
-    // because scoring them with different priors would make their value-per-hour
-    // figures incomparable, which is the one thing the ranking depends on.
-    const pExists  = pFactorExistsCalibrated(d, digits, provenDigits);
-    // Net out work the OTHER method has already done. (pAfter - pBefore) already
-    // discounts this method's own prior runs, but each method was blind to the
-    // other's coverage — so a factor prior P-1 would almost certainly have caught
-    // was still being counted as freshly findable here.
-    const pm1Already = bestPm1Prob(d, pm1Attempts);
-    const gain     = pExists * (1 - pm1Already) * (pAfter - pBefore) * 100;
-    const cpuSec   = estimateCpuSeconds('ECM', b1, null, addCurves, digits);
-
-    candidates.push({
-      method: 'ECM', b1: fmtB1(b1), b2: null, rawB1: b1, rawB2: null, curves: fmtCurves(addCurves),
-      rawCurves: addCurves, targetDigits: d, gain: gain.toFixed(2), gainPct: gain, cpuTime: cpuSec,
-      reason: pBefore < 0.02
-        ? 'Search the ' + d + '-digit level: ' + fmtCurves(addCurves) + ' curves at B1=' + fmtB1(b1) + ' gives ~63% odds of finding a ' + d + 'd factor IF one exists.'
-        : 'Finish the ' + d + '-digit level: ' + fmtCurves(haveEff) + ' of ' + fmtCurves(targetCv) + ' curves done (' + fmtPct(pBefore) + '); +' + fmtCurves(addCurves) + ' more at B1=' + fmtB1(b1) + ' reaches ~63%.',
-    });
-    if (++suggested >= 3) break;                    // never more than 3 ECM steps
-  }
+  // leaping to 55d+ which would take years. Asked again of each state in a plan: once
+  // a run ahead has finished a level, the next level is the one to finish.
+  const ecmRunsFor = (st) => {
+    const out = [];
+    let suggested = 0;
+    for (let i = 0; i < levels.length; i++) {
+      const d = levels[i], pBefore = st.ecm[i];
+      if (pBefore >= COVERED) continue;             // this level effectively done
+      // …or proven empty by the sieve. Its curves would still be credited with what they
+      // find at the levels above (as every run is), and on a fresh sieved number four
+      // curves at B1=532 were planned as "Search the 10-digit level" for that.
+      if (!(W[i] > 0)) continue;
+      const b1       = optimalB1(d);
+      const Copt     = ecmOptimalCurves(d);
+      // effective curves already done at this level (invert the probability model)
+      const haveEff  = Math.round(-Math.log(1 - Math.min(pBefore, 0.99)) * Copt);
+      const targetCv = Math.round(Copt);            // ~63% completion
+      const remaining = targetCv - haveEff;
+      // Batch up to at least 50 curves ONLY when there's a genuinely tiny leftover
+      // on an otherwise-LARGE level (e.g. "5 more curves needed out of 430 total for
+      // t30") — not whenever the level's own full target happens to be ≤50. The
+      // previous version applied Math.min(50, targetCv) unconditionally, which
+      // equals targetCv itself whenever targetCv≤50 — so a small level like t15
+      // (target 26) would always recommend the FULL 26 again regardless of
+      // progress, e.g. recommending "26 more" even after 7 of 26 were already done
+      // (should be 19 more). Now: only inflate to 50 when the level is genuinely
+      // large (>50) AND what's left is a small tail (<50); otherwise just recommend
+      // the actual remaining amount, however small — that's already correct and
+      // proportionate when the whole level is naturally small.
+      const addCurves = remaining <= 0
+        ? Math.min(50, targetCv)
+        : (targetCv > 50 && remaining < 50 ? 50 : remaining);
+      const planned  = pBefore > coverageP[d] + 1e-9;   // runs ahead of it in the plan reach this level
+      out.push({
+        method: 'ECM', b1: fmtB1(b1), b2: null, rawB1: b1, rawB2: null, curves: fmtCurves(addCurves),
+        rawCurves: addCurves, targetDigits: d, cpuTime: ecmSeconds(b1, addCurves),
+        _run: { method: 'ECM', b1, curves: addCurves },
+        _why: () => planned
+          ? 'Finish the ' + d + '-digit level: with the runs above it stands at ' + fmtPct(pBefore) + '; +' + fmtCurves(addCurves) + ' curves at B1=' + fmtB1(b1) + ' reach ~63%.'
+          : pBefore < 0.02
+            ? 'Search the ' + d + '-digit level: ' + fmtCurves(addCurves) + ' curves at B1=' + fmtB1(b1) + ' gives ~63% odds of finding a ' + d + 'd factor IF one exists.'
+            : 'Finish the ' + d + '-digit level: ' + fmtCurves(haveEff) + ' of ' + fmtCurves(targetCv) + ' curves done (' + fmtPct(pBefore) + '); +' + fmtCurves(addCurves) + ' more at B1=' + fmtB1(b1) + ' reaches ~63%.',
+      });
+      if (++suggested >= 3) break;                  // never more than 3 ECM steps
+    }
+    return out;
+  };
 
   // P-1 / P+1: cheap complementary one-shots — only if not yet done at a healthy
   // bound. Unlike ECM they're not aimed at one digit size; a single run finds
@@ -14065,28 +14114,69 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // The marginal is taken over BOTH methods' prior runs (pmCoverage): a P+1 run tests
   // p−1 half the time, so after a P−1 run at the same bounds it is worth only its p+1
   // half — and a P−1 run after a lone P+1 run is worth less than a first P−1 would be.
-  const pmGain = (method, newB1, newB2, priorP1, priorPp1) => {
+  // A P-1 (or P+1) run at a higher bound finds everything one at a lower bound does, so
+  // a new run REPLACES the state's best of its method; one no higher adds nothing.
+  const outranks = (run, best) => !best || run.b1 > best.b1 || (run.b1 === best.b1 && run.b2 > (best.b2 || 0));
+  // What `run` adds to the state `st`: the gain in percent, and where it sits.
+  // The (1 − ECM's coverage) factor is the correction that matters most for P±1: its
+  // value is concentrated in SMALL factors (15-25 digits), and on any entry with real
+  // ECM history those have already been searched to near-certainty — a few hundred
+  // curves at B1=3M covers 15d at 100% and 20d at 99.4%. Without it the escalation was
+  // credited with finding factors ECM had effectively ruled out, which on a
+  // well-worked number overstated its value by around 5x. The (1 − P±1's coverage)
+  // factor is the same correction for ECM.
+  // P±1's coverage per level from the best P-1 run `pm` and best P+1 run `pp`
+  // (pmCoverage's rule, from the cached odds).
+  const pmCovs = (pm, pp) => {
+    const A = pm && pmOdds(pm, 'P-1'), B = pp && pmOdds(pp, 'P-1'), C = pp && pmOdds(pp, 'P+1');
+    return levels.map((d, i) => pmCoverageOf(A ? A[i] : 0, B ? B[i] : 0, C ? C[i] : 0));
+  };
+  const valueRun = (st, run) => {
     let g = 0, bestD = levels[0] || 15, bestContrib = -1, bestEcmCov = 0;
-    const next = { b1: newB1, b2: newB2 };
-    const pmNew = method === 'P-1' ? next : priorP1, ppNew = method === 'P+1' ? next : priorPp1;
-    for (const d of levels) {
-      const pNew   = pmCoverage(d, pmNew, ppNew);
-      const pPrior = pmCoverage(d, priorP1, priorPp1);
-      const marginal = Math.max(0, pNew - pPrior);
-      // The correction that matters most. P-1's value is concentrated in SMALL
-      // factors (15-25 digits), and on any entry with real ECM history those have
-      // already been searched to near-certainty — a few hundred curves at B1=3M
-      // covers 15d at 100% and 20d at 99.4%. Without this the escalation was
-      // credited with finding factors ECM had effectively ruled out, which on a
-      // well-worked number overstated its value by around 5x and pushed P-1 above
-      // ECM runs that were genuinely worth more.
-      const ecmAlready = ecmProbForDigit(d, ecmAttempts);
-      const contrib = pFactorExistsCalibrated(d, digits, provenDigits) * (1 - ecmAlready) * marginal;
+    const P = st.P || (st.P = pmCovs(st.pm, st.pp));
+    const q = run.method === 'ECM' ? curveOdds(run.b1) : null;
+    const Pn = q ? null : pmCovs(run.method === 'P-1' && outranks(run, st.pm) ? run : st.pm,
+                                 run.method === 'P+1' && outranks(run, st.pp) ? run : st.pp);
+    for (let i = 0; i < levels.length; i++) {
+      const E = st.ecm[i];
+      const add = q ? (1 - P[i]) * (1 - E) * (1 - Math.exp(-run.curves * q[i]))
+                    : (1 - E) * Math.max(0, Pn[i] - P[i]);
+      const contrib = W[i] * add;
       g += contrib;
-      if (contrib > bestContrib) { bestContrib = contrib; bestD = d; bestEcmCov = ecmAlready; }
+      if (contrib > bestContrib) { bestContrib = contrib; bestD = levels[i]; bestEcmCov = E; }
     }
     return { gain: g * 100, bestD, bestEcmCov, bestShare: g > 0 ? bestContrib / g : 0 };
   };
+  // The state once `run` is made. ECM's curves are independent trials (ecmProbability's
+  // 1 − exp(−curves·p)), so they multiply what is left uncovered.
+  const applyRun = (st, run) => {
+    if (run.method === 'ECM') {
+      const q = curveOdds(run.b1);
+      return { ecm: st.ecm.map((E, i) => 1 - (1 - E) * Math.exp(-run.curves * q[i])), pm: st.pm, pp: st.pp, P: st.P };
+    }
+    return {
+      ecm: st.ecm,
+      pm: run.method === 'P-1' && outranks(run, st.pm) ? { b1: run.b1, b2: run.b2 } : st.pm,
+      pp: run.method === 'P+1' && outranks(run, st.pp) ? { b1: run.b1, b2: run.b2 } : st.pp,
+    };
+  };
+  // The state's P±1 runs are the REAL best ones — the bounds as run, B2 as logged or
+  // else GMP-ECM's default, as bestPm1Prob reads them. (The priors below are snapped
+  // down to a standard bound, for choosing the NEXT bound; as coverage that undercounted
+  // the many runs made at 10× a level's B1 — 110k, 500k, 2.5M — by 2 to 2.5×.) The live
+  // data holds 18 distinct P±1 bounds, so pm1Probability's memo keeps them all.
+  const realBestPm1 = (method) => {
+    let best = null;
+    for (const a of pm1Attempts) {
+      if (a.method !== method) continue;
+      const b1 = parseB1(a.b1);
+      if (!(b1 > 0)) continue;
+      const b2 = parseB1(a.b2) || pm1DefaultB2(b1);
+      if (!best || b1 > best.b1 || (b1 === best.b1 && b2 > best.b2)) best = { b1, b2 };
+    }
+    return best;
+  };
+  const state0 = { ecm: levels.map(d => coverageP[d]), pm: realBestPm1('P-1'), pp: realBestPm1('P+1') };
   // Best EXISTING attempt per method (if any) — a later, higher-B1 attempt
   // subsumes an earlier lower one, so only the highest B1 tried matters here.
   const bestExistingPm1 = (method) => {
@@ -14116,12 +14206,11 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // fixed "always B1=1e7" behavior had — and produces more conventional B1
   // values in the exported commands too, instead of odd numbers like 13712300.
   //
-  // The PRIOR B1 (what the user actually already ran) needs the same treatment —
-  // it's just as entry-specific, and pmGain uses it too (to compute how much
-  // probability space is already covered). Snapping it DOWN to the nearest
-  // standard value at or below the real one is the conservative direction: it
-  // can only UNDERSTATE prior coverage, never overstate it, so a genuinely
-  // worthwhile escalation is never masked as "already covered, skip it."
+  // The PRIOR B1 (what the user actually already ran) is snapped DOWN to the
+  // nearest standard value at or below the real one, for choosing the next bound
+  // from it (a P+1 step is 5× it). It used to be the prior COVERAGE as well; since
+  // 14 Dec 2026 that is the real run (realBestPm1, above) — the runs made are few
+  // distinct bounds, so the real ones cost the memo nothing.
   const _STANDARD_B1S = ECM_TABLE.map(t => t.B1);
   const snapDownB1 = (b1) => {
     let best = _STANDARD_B1S[0];
@@ -14184,12 +14273,36 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // One rung past the table — an entry already at the top B1 still has somewhere
   // to go.
   const pm1Ladder = _STANDARD_B1S.concat([_STANDARD_B1S[_STANDARD_B1S.length - 1] * 10]);
-  // The usual next B1: 5× the previous run, or 1e7 for a first one.
-  const usualNextB1 = (priorB1) => {
-    const target = priorB1 ? priorB1 * 5 : 1e7;   // 1e7 is the long-standing default
+  // The level the entry is being worked at, by GMP-ECM's recipe (its README, section
+  // 2: for a target of D digits, P-1 once at 10× that level's ECM B1, then the
+  // level's ECM curves, then D + 5). A level is done once its expected curves are
+  // (coverage 1 − 1/e: the README's "after performing the expected number of curves").
+  const ecmLevelB1 = (() => {
+    for (const row of ECM_TABLE) if (ecmProbForDigit(row.d, ecmAttempts) < 1 - Math.exp(-1) - 1e-9) return row.B1;
+    return ECM_TABLE[ECM_TABLE.length - 1].B1;
+  })();
+  // The usual next B1: 5× the previous run. A FIRST run follows GMP-ECM's recipe
+  // instead: P-1 at 10× the ECM B1 of the entry's level, P+1 at 5× it — each at the
+  // standard bound NEAREST that figure (by ratio; on a tie, the cheaper). On a fresh
+  // number both are 50k, where both used to be 1e7. (14 Dec 2026.)
+  //   · P-1: compared on the 11,962 live entries with no P-1 run, by the page's own
+  //     odds and cost, as expected P-1 finds at equal P-1 CPU (30 h to 30,000 h), a
+  //     first run at 50k against 11M: 37× to 1.3× as many. (At 250k, the bound at or
+  //     above 10× 11k: 20× to 1.3×.)
+  //   · P+1: compared on every 8th unfinished live entry, with P-1 done at its level
+  //     first, as expected P+1 finds at equal P+1 CPU (3 h to 3,000 h): 4.6× to 1.9×
+  //     as many. The recipe also runs P+1 three times per level, with new starting
+  //     values; on the same comparison that came out between 9% worse and 5% better
+  //     than one run per step — a second run is worth half the first and costs the
+  //     same — so it is not done.
+  const usualNextB1 = (priorB1, method) => {
     const above = pm1Ladder.filter(b => b > (priorB1 || 0));
     if (!above.length) return null;
-    return above.find(b => b >= target) || above[above.length - 1];
+    if (!priorB1) {
+      const t = (method === 'P-1' ? 10 : 5) * ecmLevelB1;
+      return above.reduce((a, b) => Math.abs(Math.log(b / t)) < Math.abs(Math.log(a / t)) - 1e-9 ? b : a);
+    }
+    return above.find(b => b >= priorB1 * 5) || above[above.length - 1];
   };
   // …but one P±1 run is ONE computation — it cannot be split across cores or machines
   // the way ECM's curves can — so it must fit PM1_MAX_RUN_SEC. Two cases, two rules:
@@ -14207,7 +14320,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
   //     and by the recommender's own model the best-value run on the entry, at 1.6x
   //     the value per hour of its best ECM run.
   const nextStandardB1 = (priorB1, method) => {
-    const usual = usualNextB1(priorB1);
+    const usual = usualNextB1(priorB1, method);
     if (usual == null) return null;
     const fits = (b) => estimateCpuSeconds(method, b, null, 1, digits) <= PM1_MAX_RUN_SEC;
     if (priorB1 || fits(usual)) return usual;     // a later run too long: the cost check drops it
@@ -14232,8 +14345,8 @@ function recommendNextRun(digits, attempts, provenDigits) {
     return above.length ? above[0] : null;
   };
   // When the B1 was held down, the plan says so — otherwise a small B1 looks arbitrary.
-  const heldNote = (priorB1, newB1) => {
-    const usual = usualNextB1(priorB1);
+  const heldNote = (priorB1, newB1, method) => {
+    const usual = usualNextB1(priorB1, method);
     return newB1 && usual && newB1 < usual
       ? ' B1 is held at ' + fmtB1(newB1) + ': the usual ' + fmtB1(usual) + ' would take over '
         + Math.round(PM1_MAX_RUN_SEC / 3600) + ' hours in one run on a number this size.'
@@ -14273,55 +14386,95 @@ function recommendNextRun(digits, attempts, provenDigits) {
 
   // Both P-1 and P+1 are proposed as separate candidates rather than gating one
   // behind the other — the efficiency ranking below already picks whichever (if
-  // either) is actually worth including in the final top-3.
+  // either) is actually worth including in the plan. Each is ONE run with its bound
+  // fixed here; a plan re-values it against the runs ahead of it, and never holds two
+  // of one method (the second would redo the first: they run side by side).
+  const pmRuns = [];
   {
     // The no-prior default of a flat 1e7 gets the same ceiling — it was the worst
     // case of all, being both unbounded and applied to entries with no P±1 history,
     // which at these sizes is most of them.
     const newB1 = priorP1 ? oneLevelB1(p1RealPrior) : nextStandardB1(0, 'P-1');
-    const p1res = newB1 ? pmGain('P-1', newB1, pm1DefaultB2(newB1), priorP1, priorPp1)
-                        : { gain: 0, bestD: 0 };
-    const { gain, bestD } = p1res;
     // Priced as the run it will be: continued from the stage 1 the last one left.
     const from = (newB1 && p1ResumeFrom > 0 && p1ResumeFrom < newB1) ? p1ResumeFrom : 0;
     const p1cost = newB1 ? estimateCpuSeconds('P-1', newB1, null, 1, digits, from) : Infinity;
-    if (newB1 && gain > 0.0005 && p1cost <= PM1_MAX_RUN_SEC) {
-      candidates.push({
-        method: 'P-1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, targetDigits: bestD,
-        gain: gain.toFixed(2), gainPct: gain, cpuTime: p1cost,
+    if (newB1 && p1cost <= PM1_MAX_RUN_SEC) {
+      pmRuns.push({
+        method: 'P-1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, cpuTime: p1cost,
         ...(from ? { resumeFrom: from } : {}),
-        reason: pm1Reason('P-1', priorP1, newB1, p1res)
-          + (priorP1 ? ' One level up, as GMP-ECM advises for P-1.' : heldNote(0, newB1))
+        _run: { method: 'P-1', b1: newB1, b2: pm1DefaultB2(newB1) },
+        _why: (res) => pm1Reason('P-1', state0.pm, newB1, res)
+          + (priorP1 ? ' One level up, as GMP-ECM advises for P-1.' : ' Near 10× the ECM bound of the level this number is at, as GMP-ECM advises.' + heldNote(0, newB1, 'P-1'))
           + (from ? ' Stage 1 continues from the ' + fmtB1(from) + ' already done and kept, so only the rest is paid.' : ''),
       });
     }
   }
   {
     const newB1 = nextStandardB1(priorPp1 ? priorPp1.b1 : 0, 'P+1');
-    const pp1res = newB1 ? pmGain('P+1', newB1, pm1DefaultB2(newB1), priorP1, priorPp1)
-                         : { gain: 0, bestD: 0 };
-    const { gain, bestD } = pp1res;
     // Costed as P+1, which is twice the price of P-1 at the same bound — a ceiling
     // checked against P-1 would let every P+1 through at double the limit.
     const pp1cost = newB1 ? estimateCpuSeconds('P+1', newB1, null, 1, digits) : Infinity;
-    if (newB1 && gain > 0.0005 && pp1cost <= PM1_MAX_RUN_SEC) {
-      candidates.push({
-        method: 'P+1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, targetDigits: bestD,
-        gain: gain.toFixed(2), gainPct: gain, cpuTime: pp1cost,
-        reason: pm1Reason('P+1', priorPp1, newB1, pp1res) + heldNote(priorPp1 && priorPp1.b1, newB1),
+    if (newB1 && pp1cost <= PM1_MAX_RUN_SEC) {
+      pmRuns.push({
+        method: 'P+1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, cpuTime: pp1cost,
+        _run: { method: 'P+1', b1: newB1, b2: pm1DefaultB2(newB1) },
+        _why: (res) => pm1Reason('P+1', state0.pp, newB1, res)
+          + (priorPp1 ? '' : ' Near 5× the ECM bound of the level this number is at, as GMP-ECM advises.')
+          + heldNote(priorPp1 && priorPp1.b1, newB1, 'P+1'),
       });
     }
   }
 
-  if (!candidates.length) return null;
-
   // Rank by EFFICIENCY — overall-odds gain per CPU-second — so "cheap and useful"
   // beats "fast but near-worthless". Pure speed-first wrongly ranked a 17-day P-1
-  // at <0.01% above a 20-day ECM at +1.03%. A tiny epsilon on time avoids div-by-0
-  // and keeps two equal-value runs ordered fastest-first.
-  const efficiency = c => recGain(c) / Math.max(c.cpuTime, 1);
-  candidates.sort((a, b) => (efficiency(b) - efficiency(a)) || (a.cpuTime - b.cpuTime));
-  return candidates.slice(0, 3);
+  // at <0.01% above a 20-day ECM at +1.03%. RUN_MIN_SEC keeps a zero away from the
+  // division; two equal-value runs are ordered fastest-first.
+  const efficiency = c => recGain(c) / Math.max(c.cpuTime, RUN_MIN_SEC);
+  // The runs that could come next from state `st`, valued against it and ranked; none
+  // of a P±1 method already in the plan (`used`). A P±1 run must add something
+  // (0.0005%); an ECM step is always listed, as before.
+  const rankedFrom = (st, used) => {
+    const out = [];
+    const value = (c) => {
+      const res = valueRun(st, c._run);
+      return Object.assign({}, c, {
+        gain: res.gain.toFixed(2), gainPct: res.gain, _res: res,
+        ...(c.method === 'ECM' ? {} : { targetDigits: res.bestD }),
+      });
+    };
+    for (const c of ecmRunsFor(st)) out.push(value(c));
+    for (const c of pmRuns) {
+      if (used.has(c.method)) continue;
+      const v = value(c);
+      if (v.gainPct > 0.0005) out.push(v);
+    }
+    return out.sort((a, b) => (efficiency(b) - efficiency(a)) || (a.cpuTime - b.cpuTime));
+  };
+  // A run as shown: its plan sentence is written only now, for the runs a plan keeps.
+  const stripRun = ({ _run, _why, _res, ...rec }, after) => Object.assign(rec, {
+    reason: _why(_res) + (after ? (after === 1 ? ' Valued as if the run above were made.' : ' Valued as if the runs above were made.') : ''),
+  });
+  // The plan: the best run, then the best once it is made, then the best once both are
+  // (see "What a run is worth" above). Each pick is the most valuable per CPU-second
+  // from where the plan stands, and a run made only lowers what the others add, so the
+  // plan's runs come in falling value per hour — the export, ranking every run of every
+  // entry together, meets them in the plan's order.
+  const planInOrder = (first) => {
+    const plan = [first[0]];
+    const used = new Set(first[0].method === 'ECM' ? [] : [first[0].method]);
+    let st = state0;
+    while (plan.length < 3) {
+      st = applyRun(st, plan[plan.length - 1]._run);
+      const next = rankedFrom(st, used)[0];
+      if (!next) break;
+      plan.push(next);
+      if (next.method !== 'ECM') used.add(next.method);
+    }
+    return plan.map((r, i) => stripRun(r, i));
+  };
+  const candidates = rankedFrom(state0, new Set());
+  if (!candidates.length) return null;
+  return planInOrder(candidates);
 }
 
 // Compute the remaining cofactor of an entry: E(n) with all known prime factors
@@ -14939,9 +15092,9 @@ function buildECMSection(n, e) {
         </tr>`).join('');
       const top = recs[0];
       recommendHtml = '<div style="margin-bottom:14px;padding:10px 14px;background:var(--surface2);border:1px solid var(--border2)">'
-        + '<div style="font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px">Recommended next runs <span style="color:var(--text-dim);text-transform:none;letter-spacing:0">— best value first</span></div>'
+        + '<div style="font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px">Recommended next runs <span style="color:var(--text-dim);text-transform:none;letter-spacing:0">— in order, best value first</span></div>'
         + '<div style="font-size:10px;color:var(--text-dim);line-height:1.5;margin-bottom:8px;border-left:2px solid var(--border2);padding-left:8px">'
-        +   '<span style="color:var(--green)">+Odds</span> = how much the run raises your overall odds of a new factor. '
+        +   '<span style="color:var(--green)">+Odds</span> = how much the run raises your overall odds of a new factor, counting the runs above it as made. '
         +   '<span style="color:var(--text)">Finish</span> = if it finds one, the chance that completes E(' + n + '). Hover a row for its plan.'
         + '</div>'
         + '<div style="overflow-x:auto"><table class="ecm-table"><thead><tr><th></th>'
