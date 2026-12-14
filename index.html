@@ -533,6 +533,10 @@
   .gh-field input:focus { border-color: var(--accent); }
   .gh-hint { font-size: 10px; color: var(--text-muted); grid-column: 1/-1; line-height: 1.6; }
   .gh-hint a { color: var(--accent); }
+  .gh-switch { grid-column: 1/-1; font-size: 11px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gh-switch label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .gh-switch input { accent-color: var(--accent); margin: 0; }
+  .gh-switch span { font-size: 10px; color: var(--text-muted); }
 
   /* ── ECM/Factoring attempt log ── */
   .ecm-section { margin-bottom: 20px; }
@@ -651,7 +655,7 @@ body.values-loading [data-needs-values] { opacity: .45; cursor: progress; }
     ondragover="event.preventDefault(); this.style.outline='2px dashed var(--accent)';"
     ondragleave="this.style.outline='';"
     ondrop="event.preventDefault(); this.style.outline=''; if(event.dataTransfer.files.length) importEcmFromFiles(Array.from(event.dataTransfer.files));"
-    style="background:var(--surface2)" title="Load ecm_import.txt — one or many at once (click to pick multiple, or drag them all here). Records curves done + factors, splits composites, updates recommendations. Also accepts a results_ecm.json backup, which is merged into the ECM store rather than replacing it.">
+    style="background:var(--surface2)" title="Load ecm_import.txt — one or many at once (click to pick multiple, or drag them all here). Records curves done + factors, splits composites, updates recommendations. Also accepts a JSON file of runs (a data/ecm-….json from your repository, or an old results_ecm.json), which is merged into the ECM store rather than replacing it.">
     ↑ Import ECM results
   </button>
   <button data-needs-values class="poll-btn" id="contribBtn" onclick="contributeResults()" style="display:none;background:var(--surface2)"
@@ -844,13 +848,16 @@ body.values-loading [data-needs-values] { opacity: .45; cursor: progress; }
     <label>Personal Access Token</label>
     <input type="password" id="ghToken" placeholder="github_pat_… or ghp_…" oninput="saveGHSettings()" autocomplete="new-password" data-1p-ignore data-lpignore="true" spellcheck="false">
   </div>
+  <div class="gh-switch">
+    <label><input type="checkbox" id="ghAutoPush" checked onchange="setAutoPush(this.checked)"> Push automatically</label>
+    <span id="ghAutoPushNote">About 20 seconds after your last change. Off: changes wait in this browser until you click ↑ Push.</span>
+  </div>
   <div class="gh-hint">
     Token needs <strong>Contents: Read &amp; Write</strong>; to reply on submission issues from the app, also <strong>Issues: Read &amp; Write</strong>.
     Create one at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>
     (Fine-grained token → only your repo → Contents read/write). Fine-grained tokens expire — the app says so when GitHub stops accepting yours.
     Data is saved in a <code>data/</code> folder in your repo: <code>meta.json</code>, plus one file per 1,000 entries
-    for results and for ECM runs — a push sends only the files that changed, in one commit. The old
-    <code>results.json</code> / <code>results_ecm.json</code> are read only until <code>data/</code> exists.
+    for results and for ECM runs — a push sends only the files that changed, in one commit.
   </div>
   <div class="repo-tools">
     <button data-needs-values class="poll-btn" onclick="uploadValueFiles()" style="background:var(--surface2)"
@@ -1039,9 +1046,11 @@ const LABEL_PRIMALITY_MAX_DIGITS = 300;
 // carry its own copy of it, which meant the real rule could change freely without
 // failing anything.
 //
-// The FactorDB-says-FF branch is where this went wrong. fdbCache is keyed by
-// NUMBER STRING, and small Euler values are themselves small primes — E(4) = 5,
-// E(6) = -61. So fdbCache['61'] is the record for the ENTRY E(6), not a statement
+// The FactorDB-says-FF branch is where this went wrong. fdbCache WAS keyed by number
+// string for entries too (an entry's own record is under 'E(n)' now — fdbKeyOf — so
+// this particular collision cannot recur; the rule stays), and small Euler values are
+// themselves small primes — E(4) = 5, E(6) = -61. So fdbCache['61'] was the record for
+// the ENTRY E(6), not a statement
 // about 61 as somebody else's factor. Our own code writes 'FF' for any entry we
 // consider complete (recordEcmFactor and applySieveFindings both do), and E(6) is
 // complete because 61 is prime — so every larger entry with 61 in its factor list
@@ -2219,6 +2228,10 @@ function slimEcmRun(a) {
   // added elsewhere has to be added here too or it vanishes on write.
   if (a.date) out.date = a.date;
   if (a.lastRun) out.lastRun = a.lastRun;
+  // P-1 only: the B1 a continued run took up from, and the size of the number whose
+  // stage 1 the worker kept (see pm1ResumeFrom).
+  if (a.from) out.from = a.from;
+  if (a.kept) out.kept = a.kept;
   // `ms` is the real measured run time. Dropping it would quietly downgrade
   // exact CPU figures back to estimates on the next save.
   if (a.ms > 0) out.ms = a.ms;
@@ -3029,6 +3042,8 @@ let _countdownTick = null;
 let _pushInFlight = false;
 // What is pending is also kept across a reload — see loadPending.
 const PENDING_KEY = 'eulerFDB_pending_v1';
+// 'off' switches automatic pushing off in this browser (the switch under ⚙).
+const AUTO_PUSH_KEY = 'eulerFDB_autoPush';
 let _pendingLive = false;            // startup's own bookkeeping must not rewrite it
 let _pendingWritten;                 // what was last written (undefined: nothing yet this visit)
 // 20 s after the last change. It was 45 s when every push sent 12 MB; a push is now one
@@ -3119,9 +3134,39 @@ function ensureCountdownTick() {
   }, 1000);
 }
 // Auto-push: AUTO_PUSH_DELAY_MS after the last change, push if GitHub is configured. Each new
-// change restarts the wait. Disabled when the localStorage flag is 'off'.
+// change restarts the wait. Off when this browser's flag says 'off' — the switch under ⚙.
 function autoPushEnabled() {
-  return localStorage.getItem('eulerFDB_autoPush') !== 'off';
+  try { return localStorage.getItem(AUTO_PUSH_KEY) !== 'off'; }
+  catch (e) { logSwallowed('autoPushEnabled', e); return true; }
+}
+// The switch under ⚙. The flag existed for a long time with no control: the only way
+// to set it was the browser's console.
+//   Off: whatever was waiting to go is NOT sent — both timers are stopped — and stays
+//        marked as not on GitHub; the Push button still sends it.
+//   On:  anything waiting is sent after the usual wait, exactly as if it had just changed.
+function setAutoPush(on) {
+  try {
+    if (on) localStorage.removeItem(AUTO_PUSH_KEY);
+    else localStorage.setItem(AUTO_PUSH_KEY, 'off');
+  } catch (e) { logSwallowed('setAutoPush', e); }
+  if (!autoPushEnabled()) {
+    if (_autoPushTimer) { clearTimeout(_autoPushTimer); _autoPushTimer = null; }
+    if (typeof _ecmPushTimer !== 'undefined' && _ecmPushTimer) { clearTimeout(_ecmPushTimer); _ecmPushTimer = null; }
+    _autoPushAt = 0;
+  } else if (_dirty) {
+    scheduleAutoPush();
+  }
+  syncAutoPushSwitch();
+  updateDirtyIndicator();
+  addLog(autoPushEnabled() ? 'Automatic push is on'
+                           : 'Automatic push is off — changes wait in this browser until you click Push', '');
+}
+// The checkbox shows what the flag says — also when the flag was set elsewhere (another
+// tab, an older visit, the console).
+function syncAutoPushSwitch() {
+  if (typeof document === 'undefined') return;
+  const box = document.getElementById('ghAutoPush');
+  if (box) box.checked = autoPushEnabled();
 }
 // PURE: how long to wait before retrying a push that failed `failures` times in a
 // row: 1, 2, 4, 8 minutes, then every 15.
@@ -3581,15 +3626,11 @@ function timeoutForNumber(numStr) {
 const FDB_ROUTE_DELAY_MS = 600;   // between route attempts within one number (was 300)
 const FDB_ROUTE_KEY = 'eulerFDB_route_v1';
 
-// Show the FactorDB buttons only when a route that can actually work is available.
-//
-// Without a custom proxy every route is a public CORS proxy, and those no longer
-// answer — so the buttons are dead. Presenting a dead control is its own bug: it
-// wastes the user's time, and it kept writing "FactorDB does not know this number"
-// onto entries whose only fault was that a proxy was down (2,650 of them).
-//
-// Not deleted, because the custom proxy is a route the user controls: set one and
-// the buttons come back. Everyone else uses `euler.py check`, which needs no proxy.
+// The routes by which the page can ask FactorDB one thing: whether it knows the factors
+// of a composite an import could not split (tryResolveCompositeViaFDB). A browser cannot
+// call FactorDB directly (no CORS header), so every route but the last is a public CORS
+// proxy — and those come and go. The in-app FactorDB check that also used these, its
+// buttons and its custom-proxy setting are gone: checking is done with `euler.py check`.
 function fdbRoutes(apiUrl) {
   const enc = encodeURIComponent(apiUrl);
   const out = [];
@@ -4159,11 +4200,10 @@ const ECM_TABLE = [
   // two datasets don't agree at nearby points, and splicing one point from a
   // different methodology into this table produced a non-monotonic B1 — 15d
   // showing a HIGHER B1 than 20d, which makes no sense (a larger target factor
-  // always needs an equal-or-larger smoothness bound). Below-the-table values
-  // (e.g. 15d, 10d) are now handled by properly extrapolating this table's OWN
-  // observed trend (see ecmTableB1/ecmOptimalCurves below) instead of importing a
-  // foreign, inconsistent data point — guaranteed monotonic since it's the same
-  // dataset's own slope, just extended, not a splice from elsewhere.
+  // always needs an equal-or-larger smoothness bound). Below the table, the B1 of
+  // the two lower levels (t15: 2,420; t10: 532) extends this table's OWN trend
+  // (ecmTableB1) instead of importing a foreign, inconsistent data point, and the
+  // chance of a find there is GMP-ECM's own formula (ecmCurveProbBelowTable).
   { d: 20, B1: 11e3,  curves: 74,    B2: 1.9e6  },
   { d: 25, B1: 5e4,   curves: 214,   B2: 1.3e7  },
   { d: 30, B1: 25e4,  curves: 430,   B2: 1.3e8  },
@@ -4237,7 +4277,9 @@ function pm1DefaultB2(b1) { return 0.1072 * Math.pow(b1, 1.7103); }
 function ecmTableCurves(d) {
   const T = ECM_TABLE;
   if (d <= T[0].d) {
-    // extrapolate below the table's first point (15d)
+    // Below the table's first row: its 20-to-25 trend, carried downward. Only the row
+    // itself (d = 20) is still asked for here — the probability of a smaller factor is
+    // GMP-ECM's formula now (ecmCurveProbBelowTable), not this.
     const a = T[0], b = T[1];
     const slope = (Math.log(b.curves) - Math.log(a.curves)) / (b.d - a.d);
     return Math.max(1, Math.exp(Math.log(a.curves) + slope * (d - a.d)));
@@ -4325,19 +4367,23 @@ const B1EFF_MEMO_MAX = 200000;
 //     25 digits, B1=50,000:  151 primes, 33,342 curves -> 225 curves per find (95% band 194–269)
 // The table's 74 and 214 are inside both bands; 104 and 299 are outside them.
 // GMP-ECM's own probability function, averaged over the same spread of sizes, also
-// gives 212 at 25 digits and 427 at 30 (B1=250,000). Why the earlier measurement came
-// out higher is NOT established (its code is not in this repository). A likely part:
-// test primes picked uniformly among the d-digit NUMBERS sit three times in four in
-// the top half of the size range, where a factor is harder to find (GMP-ECM's function
-// gives 232 for such primes at 25 digits), and 6,000 curves at 25 digits is only about
-// twenty finds. Not re-measured here: 30 digits and above.
+// gives 212 at 25 digits and 427 at 30 (B1=250,000).
+// The earlier measurement came out higher because it was READ at the wrong size, not
+// because it was wrong: GMP-ECM's "d digits" is a prime of 10^(d-0.5) (ecm.c:
+// pow (10., i - .5)), and those test primes — uniform among the d-digit numbers, so
+// log10 p = d - 0.33 on average — were asked of the model at their own log10 p instead
+// of half a digit up. Read at log10 p + 0.5 the November counts fit the table (tests.js,
+// ecm-measured-find-rates). The size given to this function is always the table's.
+// Under the table's first row (20 digits) the answer is GMP-ECM's own formula — see
+// ecmCurveProbBelowTable.
 // Memoised on (d, B1): the planner evaluates it for every entry and level.
 function ecmCurveProb(d, B1) {
   if (!(d > 0) || !B1 || B1 <= 1) return 0;
   const key = d + '|' + B1;
   const hit = _b1EffMemo.get(key);
   if (hit !== undefined) return hit;
-  const v = Math.min(_ecmB1EfficiencyRaw(d, B1) / ecmTableCurves(d), 1);
+  const v = d < ECM_TABLE[0].d ? ecmCurveProbBelowTable(d, B1)
+                               : Math.min(_ecmB1EfficiencyRaw(d, B1) / ecmTableCurves(d), 1);
   if (_b1EffMemo.size >= B1EFF_MEMO_MAX) _b1EffMemo.clear();
   _b1EffMemo.set(key, v);
   return v;
@@ -4375,8 +4421,157 @@ function _ecmB1EfficiencyRaw(d, B1) {
   return p / pOpt;                 // a curve at a bigger B1 IS worth more
 }
 
+// ── below the table: GMP-ECM's own formula ────────────────────────────────────
+// ECM_TABLE starts at 20 digits. Under it the page had an extension of its own (the
+// table's 20-to-25 trend carried downward, with this page's B1 ratio). Measured, it
+// was a fifth too cautious about what a curve at a t20 bound does to a 15-digit
+// factor: 1 find in 9.5 curves, where GMP-ECM's own formula says 1 in 7.1 and a run of
+// 3,000 real curves found 1 in 7.4 (406 finds; GMP-ECM's formula expects 392).
+//
+// So under the table the probability is GMP-ECM's: the function it prints its
+// "expected number of curves" from (rho.c, `ecmprob`), ported line for line —
+//   · the group order of a curve behaves like a random number exp(3.134) = 23 times
+//     smaller than the prime (Suyama's parametrisation, the one it uses on numbers
+//     this size);
+//   · stage 1: the "local" Dickman rho of Kruppa's thesis, eq. (5.6);
+//   · stage 2: for B1 under 20,000 the exact sum over the primes up to 20,000
+//     (eq. 5.10), then the integral dickmanmu.
+// What is left out is the Brent-Suyama extension, which needs stage-2 internals this
+// page does not have: it adds 0.5% to 5% under 20 digits (GMP-ECM's "-power 1" column
+// against its "default poly" one), so leaving it out errs on the cautious side.
+// B2 is GMP-ECM's default for the B1 (ecmDefaultB2). A "d-digit" factor is a prime of
+// 10^(d-0.5), as everywhere in GMP-ECM's table.
+//
+// Checked against the original, compiled from GMP-ECM's source: the same to nine
+// digits over B1 = 100 … 1e9 and 6 … 25 digits (tests.js holds a sample).
+const GMPECM_INVH = 256;                        // rho is tabulated every 1/256...
+const GMPECM_TABLEMAX = 10;                     // ...up to 10
+const GMPECM_EXTRA_SMOOTHNESS = 3.134;          // ECM_EXTRA_SMOOTHNESS in rho.c
+const GMPECM_SUMTHRESH = 20000;                 // primes up to here are summed exactly
+const GMPECM_EULER = 0.577215664901532861;
+const GMPECM_PI_SQR_6 = 1.644934066848226436;
+let _gmpEcmRho = null;
+let _gmpEcmPrimes = null;
+function _gmpEcmDilogSeries(z) {
+  let r = 0, zk = z;
+  for (let k = 1; k <= 44; k++, zk *= z) r += zk / (k * k);
+  return r;
+}
+function _gmpEcmDilog(x) {                       // x <= -1
+  if (x <= -2) { const l = Math.log(-1 / x); return -_gmpEcmDilogSeries(1 / x) - GMPECM_PI_SQR_6 - 0.5 * l * l; }
+  const log1x = Math.log(1 - x);
+  return _gmpEcmDilogSeries(1 / (1 - x)) - GMPECM_PI_SQR_6 + log1x * (0.5 * log1x - Math.log(-x));
+}
+function _gmpEcmRhoExact(x) {                    // x <= 3
+  if (x <= 0) return 0;
+  if (x <= 1) return 1;
+  if (x <= 2) return 1 - Math.log(x);
+  return 1 - Math.log(x) * (1 - Math.log(x - 1)) + _gmpEcmDilog(1 - x) + 0.5 * GMPECM_PI_SQR_6;
+}
+function _gmpEcmInit() {
+  if (_gmpEcmRho) return;
+  const invh = GMPECM_INVH, n = invh * GMPECM_TABLEMAX, t = new Float64Array(n);
+  for (let i = 0; i < 3 * invh; i++) t[i] = _gmpEcmRhoExact(i / invh);
+  for (let i = 3 * invh; i < n; i++) {
+    t[i] = t[i - 4] - 2 / 45 * (7 * t[i - invh - 4] / (i - 4) + 32 * t[i - invh - 3] / (i - 3)
+         + 12 * t[i - invh - 2] / (i - 2) + 32 * t[i - invh - 1] / (i - 1) + 7 * t[i - invh] / i);
+    if (t[i] < 0) t[i] = 0;
+  }
+  const sieve = new Uint8Array(GMPECM_SUMTHRESH + 1), primes = [];
+  for (let i = 2; i <= GMPECM_SUMTHRESH; i++) {
+    if (sieve[i]) continue;
+    primes.push(i);
+    for (let j = i * i; j <= GMPECM_SUMTHRESH; j += i) sieve[j] = 1;
+  }
+  _gmpEcmRho = t; _gmpEcmPrimes = primes;
+}
+function _gmpEcmDickmanRho(alpha) {              // alpha < GMPECM_TABLEMAX
+  if (alpha <= 3) return _gmpEcmRhoExact(alpha);
+  const a = Math.floor(alpha * GMPECM_INVH);
+  const rho1 = _gmpEcmRho[a], rho2 = (a + 1) < GMPECM_TABLEMAX * GMPECM_INVH ? _gmpEcmRho[a + 1] : 0;
+  return rho1 + (rho2 - rho1) * (alpha * GMPECM_INVH - a);
+}
+function _gmpEcmDickmanLocal(alpha, x) {
+  if (alpha <= 1) return _gmpEcmRhoExact(alpha);
+  if (alpha < GMPECM_TABLEMAX) return _gmpEcmDickmanRho(alpha) - GMPECM_EULER * _gmpEcmDickmanRho(alpha - 1) / Math.log(x);
+  return 0;
+}
+function _gmpEcmDickmanLocalI(ai, x) {
+  const invh = GMPECM_INVH, top = GMPECM_TABLEMAX * invh;
+  if (ai <= 0) return 0;
+  if (ai <= invh) return 1;
+  if (ai <= 2 * invh && ai < top) return _gmpEcmRho[ai] - GMPECM_EULER / Math.log(x);
+  if (ai < top) {
+    const logx = Math.log(x);
+    return _gmpEcmRho[ai] - (GMPECM_EULER * _gmpEcmRho[ai - invh] + (1 - GMPECM_EULER) * _gmpEcmRho[ai - 2 * invh] / logx) / logx;
+  }
+  return 0;
+}
+function _gmpEcmDickmanMu(alpha, beta, x) {
+  const invh = GMPECM_INVH, h = 1 / invh, top = GMPECM_TABLEMAX * invh;
+  let ai = Math.ceil((alpha - beta) * invh); if (ai > top) ai = top;
+  const a = ai * h;
+  let bi = Math.floor((alpha - 1) * invh); if (bi > top) bi = top;
+  const b = bi * h;
+  let sum = 0;
+  for (let i = ai + 1; i < bi; i++) sum += _gmpEcmDickmanLocalI(i, x) / (alpha - i * h);
+  sum += 0.5 * _gmpEcmDickmanLocalI(ai, x) / (alpha - a);
+  sum += 0.5 * _gmpEcmDickmanLocalI(bi, x) / (alpha - b);
+  sum *= h;
+  sum += (a - alpha + beta) * 0.5 * (_gmpEcmDickmanLocalI(ai, x) / (alpha - a) + _gmpEcmDickmanLocal(alpha - beta, x) / beta);
+  sum += (alpha - 1 - b) * 0.5 * (_gmpEcmDickmanLocal(alpha - 1, x) + _gmpEcmDickmanLocalI(bi, x) / (alpha - b));
+  return sum;
+}
+// GMP-ECM's ecmprob(B1, B2, N) for N = 10^(digits-0.5), without Brent-Suyama (S = 1).
+function gmpEcmProb(B1, B2, digits) {
+  if (!(B1 >= 2) || !(digits > 0)) return 0;
+  _gmpEcmInit();
+  const lnEff = (digits - 0.5) * Math.LN10 - GMPECM_EXTRA_SMOOTHNESS;        // ln(N / exp(delta))
+  if (!(lnEff > 0)) return 1;
+  if (lnEff <= Math.log(B1)) return 1;
+  const effN = Math.exp(lnEff);
+  const alpha = lnEff / Math.log(B1);
+  const stage1 = _gmpEcmDickmanLocal(alpha, effN);
+  let stage2 = 0;
+  if (B2 > B1) {
+    let beta;
+    if (B1 < GMPECM_SUMTHRESH) {
+      // the exact sum over the primes in (B1, min(B2, 20000)] — GMP-ECM takes both as integers
+      const lo = Math.floor(B1), hi = Math.floor(Math.min(B2, GMPECM_SUMTHRESH)), invLogB1 = 1 / Math.log(lo);
+      for (const q of _gmpEcmPrimes) {
+        if (q <= lo) continue;
+        if (q > hi) break;
+        stage2 += _gmpEcmDickmanLocal((lnEff - Math.log(q)) * invLogB1, effN / q) / q;
+      }
+      beta = Math.log(B2) / Math.log(Math.min(B2, GMPECM_SUMTHRESH));
+    } else beta = Math.log(B2) / Math.log(B1);
+    if (beta > 1) stage2 += _gmpEcmDickmanMu(alpha, beta, effN);
+  }
+  const p = stage1 + stage2;
+  return p > 0 ? Math.min(p, 1) : 0;
+}
+// One curve at B1 against a factor of fewer digits than the table's first row.
+// GMP-ECM's formula as it stands up to five digits under the table; over those five
+// digits it is brought up to the table's own value at its first row, so that nothing
+// jumps where the two meet. (They do not quite agree there: at B1 = 11,000 the formula
+// says 86 curves for 20 digits, the table 74 — the table is kept, by decision.)
+function ecmCurveProbBelowTable(d, B1) {
+  const d0 = ECM_TABLE[0].d, B2 = ecmDefaultB2(B1);
+  const f = gmpEcmProb(B1, B2, d);
+  const w = Math.max(0, Math.min(1, (d - (d0 - 5)) / 5));
+  if (!(w > 0) || !(f > 0)) return f;
+  const f0 = gmpEcmProb(B1, B2, d0);
+  const t0 = Math.min(_ecmB1EfficiencyRaw(d0, B1) / ecmTableCurves(d0), 1);
+  if (!(f0 > 0) || !(t0 > 0)) return f;
+  return Math.min(1, f * Math.pow(t0 / f0, w));
+}
+
 // Probability of finding a d-digit factor with `curves` curves.
 // If b1 is supplied and differs from optimal, scale effective curves down.
+// 1 - exp(-curves x p) is GMP-ECM's own convention ("after the expected number of curves
+// the chance that the factor was missed is exp(-1)"). It is the many-curves form: for ONE
+// curve against a small factor it is a little under p itself (p = 0.13 gives 0.122) —
+// where one curve's chance is wanted, that is ecmCurveProb.
 function ecmProbability(digits, curves, b1) {
   // An unknown target size is NOT full coverage.
   //
@@ -4717,10 +4912,8 @@ function renderLog() {
 
 const GH_SETTINGS_KEY = 'eulerFDB_ghSettings';
 const FDBW_KEY = 'eulerFDB_fdbUnknownWeight_v1';
-const GH_DATA_FILE    = 'results.json';
-const GH_ECM_FILE     = 'results_ecm.json'; // ECM/P±1 run logs, synced separately
-// results.json schema version. Bump when the on-disk format changes so old
-// files can be detected and (if needed) migrated or flagged on pull.
+// The data's schema version (meta.json carries it). Bump when the stored format changes,
+// so older data can be detected and (if needed) migrated or flagged on pull.
 const SCHEMA_VERSION  = 3;
 
 function loadGHSettings() {
@@ -4779,7 +4972,6 @@ function saveGHSettings() {
     // only ever replaced when it was EMPTY, so the old repository's file IDs and
     // factors stayed and were merged into the new one's base — the push guard then
     // compared against data the new repository never had.
-    _lastPushedSha = null;
     _syncBase = null;
   }
   if (s.token !== hadToken) clearTokenRejected();   // a new token gets a fresh hearing
@@ -4830,6 +5022,7 @@ function loadGHSettingsToUI() {
   set('ghRepo',   s.repo);
   set('ghBranch', s.branch || 'main');
   set('ghToken',  s.token);
+  syncAutoPushSwitch();
 }
 
 async function fetchLastUpdateTime() {
@@ -4841,7 +5034,7 @@ async function fetchLastUpdateTime() {
     const repo   = s.repo   || 'euler-factordb';
     const branch = s.branch || 'main';
     // Use GitHub commits API — public endpoint, no token needed
-    const url = `https://api.github.com/repos/${user}/${repo}/commits?path=${(_syncBase && _syncBase.files && Object.keys(_syncBase.files).length) ? DATA_DIR : GH_DATA_FILE}&sha=${branch}&per_page=1`;
+    const url = `https://api.github.com/repos/${user}/${repo}/commits?path=${DATA_DIR}&sha=${branch}&per_page=1`;
     const r   = await fetch(url, { headers: { 'Accept': 'application/vnd.github+json' } });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const commits = await r.json();
@@ -4870,10 +5063,6 @@ function toggleGithubSettings() {
   if (panel) panel.classList.toggle('open');
 }
 
-function ghApiBase() {
-  const s = loadGHSettings();
-  return `https://api.github.com/repos/${s.user}/${s.repo}/contents/${GH_DATA_FILE}`;
-}
 
 function ghHeaders() {
   const s = loadGHSettings();
@@ -4885,10 +5074,6 @@ function ghHeaders() {
   };
 }
 
-function ghEcmApiBase() {
-  const s = loadGHSettings();
-  return `https://api.github.com/repos/${s.user}/${s.repo}/contents/${GH_ECM_FILE}`;
-}
 
 // Merge an ECM payload (from results_ecm.json) into local storage. For each entry,
 // dedup attempts by method+B1; when two match, keep the HIGHER curve count (so
@@ -4947,6 +5132,8 @@ function normalizeEcmAttempts(attempts) {
     // lastRun takes the LATER of the two — it marks the most recent work.
     if (a.lastRun && (!hit.lastRun || a.lastRun > hit.lastRun)) hit.lastRun = a.lastRun;
     if (a.b2 && !hit.b2) hit.b2 = a.b2;
+    if (a.from && !hit.from) hit.from = a.from;
+    if (a.kept && !hit.kept) hit.kept = a.kept;
   }
   return out;
 }
@@ -5005,7 +5192,7 @@ function mergeEcmInto(local, remoteEcm) {
       // browsers that had each logged the same run in their own words kept their own,
       // and each one's next pull found GitHub "lacking" its version and pushed it back —
       // the same file, to and fro, for as long as both were in use.
-      for (const f of ['b2', 'poly', 'I', 'tool', 'source', 'note']) {
+      for (const f of ['b2', 'poly', 'I', 'tool', 'source', 'note', 'from', 'kept']) {
         const mine = hit[f], theirs = a[f];
         if (theirs != null && theirs !== '' && (mine == null || mine === '' || String(theirs) < String(mine))) hit[f] = theirs;
       }
@@ -5031,7 +5218,6 @@ function mergeEcmInto(local, remoteEcm) {
   return merged;
 }
 
-// Pull results_ecm.json and merge it into local ECM logs. Public (no token needed).
 // Do two ECM stores hold the same runs, in ANY order? Numbers, the runs within a
 // number and the fields within a run are compared as sets: a pull appends GitHub's
 // runs after the local ones, so the merged text never matches GitHub's file
@@ -5047,8 +5233,8 @@ function ecmContentKey(ecm) {
 }
 function sameEcmContent(a, b) { return ecmContentKey(a) === ecmContentKey(b); }
 
-// The merge step of an ECM pull — the same for chunks (ranges = the pulled blocks) and
-// the old single file (ranges = null: all of it).
+// The merge step of an ECM pull. `ranges` are the blocks of n the pulled files cover
+// (null: everything).
 function mergePulledEcm(remoteEcm, ranges) {
   const before = JSON.stringify(loadECM());
   // Runs deleted here and not yet pushed stay deleted, whatever GitHub still holds.
@@ -5077,40 +5263,7 @@ function mergePulledEcm(remoteEcm, ranges) {
   return changed;
 }
 
-async function pullECMFile() {
-  const s = loadGHSettings();
-  const user = s.user || 'hilbertfrank1285', repo = s.repo || 'euler-factordb', branch = s.branch || 'main';
-  ensureSyncBase();
-  const knownEcm = (_syncBase && _syncBase.repoKey === repoKeyNow()) ? _syncBase.ecmSha : null;
-  if (knownEcm && localHasEcmData()) {
-    const cur = await remoteShaOf(user, repo, branch, GH_ECM_FILE, s.token);
-    if (cur && cur === knownEcm) {
-      addLog('results_ecm.json is unchanged on GitHub since your last sync — nothing to download', '');
-      return false;                       // a completed pull that changed nothing
-    }
-  }
-  const apiUrl = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + GH_ECM_FILE + '?ref=' + branch + '&_=' + Date.now();
-  const headers = { 'Accept': 'application/vnd.github.raw+json' };
-  if (s.token) headers['Authorization'] = 'Bearer ' + s.token;
-  const r = await fetch(apiUrl, { headers, cache: 'no-store' });
-  if (r.status === 404) {
-    addLog('No results_ecm.json yet — will be created on next push', '');
-    setSyncBase({ ecmSha: null, ecm: {} });
-    return false;
-  }
-  if (!r.ok) throw new Error('HTTP ' + r.status + ' pulling ECM file');
-  const bytes = new Uint8Array(await r.arrayBuffer());
-  const text = new TextDecoder().decode(bytes);
-  const payload = JSON.parse(text);
-  const remoteEcm = payload.ecm || payload || {};
-  setSyncBase({ ecmSha: await gitBlobSha(bytes).catch(() => undefined), ecm: remoteEcm });
-  return mergePulledEcm(remoteEcm, null);
-}
 
-// Push local ECM logs to results_ecm.json (separate from results.json).
-// Signature of the ECM content as of our last successful push — used to skip
-// re-pushing byte-identical content. Nulled on failure and on pull (a pull can
-// change local ECM data, so a stale signature could wrongly skip a real push).
 function setGHStatus(msg, cls = '') {
   try {
     // There is no status ELEMENT any more — the toolbar that held it is gone — so
@@ -5298,8 +5451,8 @@ function buildSyncPayload() {
     fdbUnknown: Array.from(loadFdbUnknownSet()),
     queryLimits: loadQueryLimits(),
     historyStart: historyStartTs(),
-    // ECM run logs now live in their own file (results_ecm.json), pushed separately.
-    // Omitted here to keep results.json small and avoid two copies drifting.
+    // The logged runs are not part of this payload: they go to the data/ecm-*.json
+    // files, in the same push and the same commit (planChunkedPush).
     updatedAt: new Date().toISOString(),
   };
 }
@@ -5402,6 +5555,40 @@ function mergeFactorRecords(local, remote, valStr) {
   // replayFDBCache promotes a cached FF straight to 'full' without re-checking the
   // arithmetic — so a wrong one here becomes a wrong entry on every device.
   const RESOLVED = ['FF', 'P', 'PRP'];
+  // ── FactorDB's newer answer wins over its own older one ──────────────────
+  // FactorDB said "fully factored" and later "not fully factored" (CF): it has taken
+  // back the last prime. The check that brought the CF removes that factor here
+  // (applyFdbResult) — and the union then put it straight back from the older record,
+  // on GitHub or on another machine, with the older FF beside it ("arithmetic does
+  // not expire"): complete again, on a word FactorDB no longer gives.
+  //
+  // So ONE factor is not carried across — the largest of the union — and only when
+  //   · FactorDB's LATER answer (by when it was given, not by which record is newer)
+  //     is CF, and the side that got it does not hold the factor;
+  //   · its EARLIER answer, on the side that does hold it, was a completeness verdict;
+  //   · nothing here stands behind the factor: it is too large to test and you have
+  //     not vouched for it (factorStandsAsPrime).
+  // Everything else is as it was. A factor found here — by ECM, by the sieve, typed
+  // in — is small enough to test or is vouched for, and a later C or U says nothing
+  // about factors at all: a timestamp still cannot remove a discovery.
+  try {
+    const nOf = (local && local.n != null) ? local.n : ((remote && remote.n != null) ? remote.n : null);
+    const la = fdbAnswer(local), ra = fdbAnswer(remote);
+    if (nOf != null && la && ra && la.at !== ra.at && union.length > 1) {
+      const lateIsLocal = la.at > ra.at;
+      const late = lateIsLocal ? local : remote, early = lateIsLocal ? remote : local;
+      const lateSaid = lateIsLocal ? la : ra, earlySaid = lateIsLocal ? ra : la;
+      if (lateSaid.status === 'CF' && RESOLVED.includes(earlySaid.status)) {
+        const largest = union.reduce((x, y) => parseFactorExpr(x).value > parseFactorExpr(y).value ? x : y);
+        const holds = (rec) => collapseFactorPowers(clean(rec)).map(String).includes(String(largest));
+        if (holds(early) && !holds(late) && !factorStandsAsPrime(nOf, largest)) {
+          union = union.filter(f => f !== largest);
+          addLog('E(' + nOf + '): FactorDB no longer confirms its ' + String(largest).length
+            + '-digit last factor — not taken back from the older record', 'warn');
+        }
+      }
+    }
+  } catch (e) { logSwallowed('mergeFactorRecords/withdrawn', e); }
   // A completeness claim survives only if the union is exactly the claimant's own
   // factors. Comparing counts let an FF claiming 31^2, checked down to 31, keep FF.
   const unionKey = JSON.stringify(union.map(String));
@@ -5468,9 +5655,9 @@ function mergeSyncPayload(remote) {
   if (remote.version == null && !('changelog' in remote)) {
     /* range files only — meta.json (version, changelog) was unchanged: nothing to say */
   } else if (remoteVersion > SCHEMA_VERSION) {
-    addLog(`⚠ results.json is schema v${remoteVersion} but this app expects v${SCHEMA_VERSION}. Update the app — pulling anyway, some fields may be ignored.`, 'warn');
+    addLog(`⚠ The data on GitHub is schema v${remoteVersion} but this app expects v${SCHEMA_VERSION}. Update the app — pulling anyway, some fields may be ignored.`, 'warn');
   } else if (remoteVersion < SCHEMA_VERSION) {
-    addLog(`Note: results.json is schema v${remoteVersion} (current is v${SCHEMA_VERSION}). Pulling and upgrading on next push.`, '');
+    addLog(`Note: the data on GitHub is schema v${remoteVersion} (current is v${SCHEMA_VERSION}). Pulling and upgrading on next push.`, '');
   }
   // FDB cache: both local and remote are number-string keyed
   // Remote (results.json) is now n-keyed — convert to number-string keys using eulerValues
@@ -5528,13 +5715,6 @@ function mergeSyncPayload(remote) {
   [...localCL, ...remoteCL].forEach(e => clMap.set(`${e.n}_${e.ts}`, e));
   const mergedCL = Array.from(clMap.values()).sort((a,b) => (b.ts||0)-(a.ts||0)).slice(0, 100);
   saveChangelog(mergedCL);
-
-  // ECM: backward-compat — old results.json files carried an `ecm` field. New files
-  // don't (ECM lives in results_ecm.json now), so this only fires for legacy data.
-  // Use mergeEcmData so curve counts accumulate by max rather than first-wins.
-  if (remote.ecm && Object.keys(remote.ecm).length) {
-    saveECM(mergeEcmData(remote.ecm));
-  }
 
   // Cofactor-digits cache: simple union. Each entry is a deterministic function of
   // (value, factors) and carries its own factors-fingerprint, which getCofactorDigits
@@ -5719,19 +5899,6 @@ function loadSyncBase() {
   try { const b = JSON.parse(kvGet(SYNC_BASE_KEY) || 'null'); return b && b.repoKey === repoKeyNow() ? b : null; }
   catch (e) { return null; }
 }
-// A file's current git blob ID on GitHub — a small request, not the file. Null on any
-// failure, which simply means "download it", never "skip it".
-async function remoteShaOf(user, repo, branch, file, token) {
-  try {
-    const headers = { 'Accept': 'application/vnd.github+json' };
-    if (token) headers['Authorization'] = 'Bearer ' + token;
-    const r = await fetch('https://api.github.com/repos/' + user + '/' + repo + '/contents/' + file
-                          + '?ref=' + branch + '&_=' + Date.now(), { headers, cache: 'no-store' });
-    if (!r.ok) return null;
-    const d = await r.json();
-    return (d && d.sha) || null;
-  } catch (e) { return null; }
-}
 // A download is skipped only if this browser actually HOLDS the merged data — never
 // after its storage was cleared, whatever IDs are remembered.
 function localHasMainData() { try { return Object.keys(fdbCache || {}).length > 0; } catch (e) { return false; } }
@@ -5748,7 +5915,8 @@ function localHasEcmData()  { try { return Object.keys(loadECM() || {}).length >
 // differs from GitHub's; a pull downloads only files whose ID changed. The merge is the
 // same code as before: mergeSyncPayload and mergeEcmData treat every part as optional
 // and MERGE it, so any subset of the files is a valid, partial payload.
-// The old results.json / results_ecm.json are read only while data/ does not exist.
+// (The single files results.json / results_ecm.json of the layout before this one are
+// no longer read at all.)
 const DATA_DIR = 'data';
 const CHUNK_N  = 1000;
 const META_PATH = DATA_DIR + '/meta.json';
@@ -6129,14 +6297,6 @@ async function gitBlobSha(bytes) {
   const d = await crypto.subtle.digest('SHA-1', all);
   return Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
-async function ghShaAt(apiBase) {
-  const s = loadGHSettings();
-  const r = await fetch(apiBase + '?ref=' + (s.branch || 'main') + '&_=' + Date.now(), { headers: ghHeaders(), cache: 'no-store' });
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error('HTTP ' + r.status + ' checking GitHub before pushing');
-  const d = await r.json();
-  return d.sha || null;
-}
 
 // Re-apply a reset after a merge brought the entry's data back. Works from the
 // FactorDB records themselves, so it does not need the entry list to be built yet.
@@ -6160,7 +6320,8 @@ function resetEntryData(n) {
   saveECM(ecmAll);
 }
 
-// Pull and merge BOTH files, waiting for the ECM one too. True only if both worked.
+// Pull and merge BOTH kinds of file — results and runs — waiting for the runs too.
+// True only if both worked.
 async function pullBothFromGitHub() {
   const mainOk = await githubPull(false);
   let ecmOk = false;
@@ -6169,7 +6330,7 @@ async function pullBothFromGitHub() {
   return mainOk !== false && ecmOk;
 }
 
-// Runs before every push. Returns { ok, mainSha } — ok false means do not push.
+// Runs before every push. Returns { ok, snap } — ok false means do not push.
 // ── An old tab must not push ───────────────────────────────────────────────────
 // Many sync bugs here came from a tab still running older code after a new version was
 // deployed, writing data the old way (C records without their factors; the old two-file
@@ -6208,18 +6369,13 @@ async function pushGuard() {
   }
   ensureSyncBase();
   const b = _syncBase || {};
-  // Has GitHub changed since this browser last synced? In the chunked layout: any file
-  // whose ID differs, or that this browser has never seen. Before migration: the two
-  // old files' IDs, as before.
-  const listing = await dataListing(syncCtx());
-  let unseen;
-  if (listing) {
-    const known = b.files || {};
-    unseen = !_syncBase || !b.files || Object.keys(listing).some(p => listing[p] !== known[p]);
-  } else {
-    const [mainSha, ecmSha] = await Promise.all([ghShaAt(ghApiBase()), ghShaAt(ghEcmApiBase())]);
-    unseen = !_syncBase || !('mainSha' in b) || !('ecmSha' in b) || mainSha !== b.mainSha || ecmSha !== b.ecmSha;
-  }
+  // Has GitHub changed since this browser last synced? Any file under data/ whose ID
+  // differs, or that this browser has never seen. No data/ folder at all is an empty
+  // repository: nothing to have missed, once this browser has looked (a pull records
+  // an empty file list).
+  const listing = (await dataListing(syncCtx())) || {};
+  const known = b.files || {};
+  const unseen = !_syncBase || !b.files || Object.keys(listing).some(p => listing[p] !== known[p]);
   const stop = (why, retry) => { setGHStatus(why, 'err'); addLog(why, 'warn'); return { ok: false, retry: !!retry }; };
   if (unseen) {
     addLog('GitHub has changes this browser has not seen — merging them in before pushing', '');
@@ -6259,10 +6415,6 @@ function mergePulledMain(payload, skipRender, recordBase) {
   // cache debounce sits outside that.
   try { flushFDBCache(); } catch (e) { logSwallowed('githubPull/flush', e); }
   const snapBefore = (kvGet(STORAGE_KEY)||'') + '\u0001' + (kvGet(CHANGELOG_KEY)||'') + '\u0001' + (kvGet(ECM_KEY)||'');
-  // Skip the GitHub API base64 decode — raw URL returns plain JSON
-  // A pull means the remote may have advanced past whatever we last pushed, so
-  // any SHA we cached is no longer trustworthy — force the next push to re-fetch.
-  _lastPushedSha = null;
   mergeSyncPayload(payload);
   // A merge brings back what was reset here but not yet pushed — reset it again.
   for (const n of deletedHere().entries) resetEntryData(Number(n));
@@ -6347,68 +6499,20 @@ async function githubPull(skipRender) {
   setGHBtns(true);
   setGHStatus('Pulling from GitHub…', 'busy');
   try {
-    // The chunked layout, whenever GitHub has it. Only a definite "no data/ folder"
-    // falls through to the old single files.
     const ctx = { user, repo, branch, token: s.token || '', t0: Date.now() };
     const listing = await dataListing(ctx);
     if (listing) return await pullChunked(listing, skipRender, ctx);
-    // Is GitHub's copy the one this browser already merged? Then there is nothing to
-    // download: ask for its ID — a small request — before fetching 8 MB.
-    ensureSyncBase();
-    const knownSha = (_syncBase && _syncBase.repoKey === repoKeyNow()) ? _syncBase.mainSha : null;
-    if (knownSha && localHasMainData()) {
-      const cur = await remoteShaOf(user, repo, branch, GH_DATA_FILE, s.token);
-      if (cur && cur === knownSha) {
-        addLog('results.json is unchanged on GitHub since your last sync — nothing to download', '');
-        setGHStatus('✓ Up to date with GitHub', 'ok');
-        _ecmPullPromise = pullECMFile()
-          .then(changed => { if (changed) { try { renderStats(); applyFilters(); } catch(e) { logSwallowed('ecmPull/render', e); } } return true; })
-          .catch(ecmErr => { addLog('ECM file pull skipped: ' + ecmErr.message, 'warn'); return false; });
-        if (hasDeletionsPending()) markDirty('deletions');
-        return true;
-      }
-    }
-    // Use GitHub API contents endpoint — bypasses raw.githubusercontent.com CDN cache
-    // Returns base64-encoded content with current commit SHA — always fresh
-    const apiUrl = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + GH_DATA_FILE + '?ref=' + branch + '&_=' + Date.now();
-    const headers = { 'Accept': 'application/vnd.github.raw+json' };
-    // Add token if available for higher rate limits (60/hr → 5000/hr)
-    if (s.token) headers['Authorization'] = 'Bearer ' + s.token;
-    const r = await fetch(apiUrl, { headers, cache: 'no-store' });
-    if (r.status === 404) {
-      // File doesn't exist yet — treat as empty, allow push to create it
-      setGHStatus('No data on GitHub yet — your first push creates it', '');
-      addLog('No data on GitHub yet — starting fresh', '');
-      setSyncBase({ mainSha: null, factors: {} });
-      // A pull that COMPLETED is a success, whatever it found — including "no file yet",
-      // which pullECMFile reports as false (nothing changed). Only a thrown error is a
-      // failure. Passing that false through made the push guard refuse to push to a
-      // brand-new, empty repository, forever.
-      _ecmPullPromise = pullECMFile().then(() => true).catch(err => { addLog('ECM file pull skipped: ' + err.message, 'warn'); return false; });
-      return true;
-    }
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    // raw accept header returns content directly. Read as BYTES: their git blob ID is
-    // what the push guard compares with GitHub's current version.
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    const text = new TextDecoder().decode(bytes);
-    const payload = JSON.parse(text);
-    const pulledSha = await gitBlobSha(bytes).catch(() => undefined);
-    // Snapshot dirty-relevant storage + the dirty flag itself BEFORE merging. The
-    // save functions mergeSyncPayload calls (saveFDBCache/saveChangelog/saveECM)
-    // unconditionally markDirty() as a side effect of their normal write path —
-    // correct for real local edits, but wrong for a PULL that adds nothing new
-    // (which would otherwise silently schedule a spurious auto-push on every load).
-    // If nothing actually changed, restore whatever dirty state existed before the
-    // pull — preserving genuine pending local edits while not manufacturing new ones.
-    await preloadForMerge(payload);
-    mergePulledMain(payload, skipRender, () => setSyncBase({ mainSha: pulledSha, factors: factorsFromPayload(payload) }));
-    // Pull the separate ECM run-log file in the BACKGROUND (don't block the UI).
-    // It only affects recommendation/curve counts, so a slightly later refresh is fine.
-    _ecmPullPromise = pullECMFile()
-      .then(changed => { if (changed) { try { renderStats(); applyFilters(); } catch(e) { logSwallowed('ecmPull/render', e); } } return true; })
-      .catch(ecmErr => { addLog('ECM file pull skipped: ' + ecmErr.message, 'warn'); return false; });
-    // Deletions made here and not yet pushed must still be pushed after a reload.
+    // No data/ folder: nothing has been pushed to this repository yet. (The single
+    // files results.json and results_ecm.json of the layout before data/ are no longer
+    // read — removed 12 Dec 2026. Runs from such a file can still be brought in by
+    // hand, through Import ECM results.)
+    setGHStatus('No data on GitHub yet — your first push creates it', '');
+    addLog('No data on GitHub yet — starting fresh', '');
+    // A pull that COMPLETED is a success, whatever it found — including "nothing there
+    // yet". Recording that GitHub holds no files is what lets the push guard allow the
+    // first push to a brand-new, empty repository.
+    setSyncBase({ files: {}, factors: {}, ecm: {} });
+    _ecmPullPromise = Promise.resolve(true);
     if (hasDeletionsPending()) markDirty('deletions');
     return true;
   } catch(e) {
@@ -6419,13 +6523,6 @@ async function githubPull(skipRender) {
     setGHBtns(false);
   }
 }
-
-// SHA of results.json as of OUR last successful push. Lets the next push skip a
-// GET request. Set to null whenever it might be stale (push failure, settings
-// change, or a pull that brought down a different version) so the code falls
-// back to fetching it fresh — a wrong SHA is self-correcting via the conflict
-// retry path, but avoiding a needless failed PUT is better.
-let _lastPushedSha  = null;
 
 // Offline/online detection
 window.addEventListener('offline', () => {
@@ -6794,9 +6891,9 @@ function csvEsc(v) {
 // no repo configured at all would each make that sentence a lie, and the button
 // would delete the only copy.
 //
-// The ECM log matters most here because it is a SEPARATE file (results_ecm.json)
-// on its own debounce — pushing factors does not push it, so "I pushed" is not
-// evidence that it is safe.
+// (When this was written the ECM log was a separate file with a push of its own, so
+// "I pushed" was no evidence it had gone. Runs and factors go up together now, in one
+// commit; what remains of it is the run log's own, shorter, wait before that push.)
 function unpushedWork() {
   const bits = [];
   const s = loadGHSettings();
@@ -7221,6 +7318,165 @@ async function copyCommand(btn, clip, resetMs) {
   return cmd;
 }
 
+// ══ P-1 keeps its stage 1 (Linux workers) ══════════════════════════════════════
+// A P-1 run's stage 1 to some B1 is the first part of its stage 1 to any higher B1, so
+// the next, higher run on the same number need not start again: GMP-ECM writes the
+// state to a file (-chkpnt) and takes a run up from such a file (-resume). With the
+// steps the planner takes (12× at the median) that is 3.6% of the P-1 steps planned
+// on 13 Dec 2026 — little.
+//
+// WHEN the state is written — read from GMP-ECM's source (pm1.c), and seen in two
+// long runs: always when stage 1 is done. WITHIN stage 1 only for the primes above
+// min(3000 × the number's bits, 50 million): those go in batches, with a checkpoint
+// every ten minutes of CPU, while everything below is one single exponentiation,
+// during which nothing can be written. Nearly every number here is above 5,017
+// digits, where that limit is 50 million — so a run to B1 = 43M or less has no
+// checkpoint until its stage 1 is through.
+// For a run that is stopped this means: stopped in stage 2, it keeps its stage 1,
+// which it used to lose; stopped in stage 1, it starts again as it always did,
+// except for the part of a B1 above 50 million.
+//
+// What it does NOT cover, on purpose:
+//   · Stage 2. It is made again in full at every B1; there is nothing to continue.
+//   · P+1. A continued run keeps its starting value, and for P+1 only half the
+//     starting values work at all (GMP-ECM's README: run it three times, with different
+//     ones). A fresh run draws a new one; a continued run would be stuck with the old.
+//   · Windows. The .bat lines are as they were.
+//   · -save, and with it GMP-ECM's catching of a stop signal: a P-1 stage 2 does not
+//     look for the signal, so a stop would hang until the stage is through.
+//
+// The state is of ONE number: E(n) with the factors known when the run was made
+// divided out. Continued after a factor is found, it would be a run on the old, larger
+// number — which finds that same factor again. So the file is named by the entry and
+// by what is divided out, and a new factor means a new name and a run from the start.
+
+// PURE: the export summary's line on the P-1 runs that keep their stage 1.
+function pm1ExportNote(keeping, continuing) {
+  return 'P-1: ' + keeping + ' run(s) keep the state of their stage 1 on the server (~/ecm_save)'
+    + (continuing > 0 ? ' · ' + continuing + ' of them continue from one kept by an earlier run, and are priced that way' : '')
+    + ' · a run stopped in its stage 2 keeps its stage 1';
+}
+// Ask until the answer is one this question takes, or the question is cancelled (null).
+// On 13 Dec 2026 the export's platform question moved to where "Rank runs by" had been,
+// and an answer typed out of habit for the other question would have been taken for an
+// answer: "1" at the platform made a Windows batch, which send-ecm.ps1 cannot start.
+// Anything else is asked again, with a note — five times at most: a prompt that keeps
+// giving the same wrong answer is broken, and then nothing is chosen.
+const PLATFORM_ANSWER = /^(win|windows|bat|w|linux|sh|bash|l)$/i;
+const RANK_ANSWER = /^(|1|2|f|factors?|c|complete|completion)$/i;     // empty: the default, as before
+function promptChoice(text, def, valid, hint) {
+  let note = '';
+  for (let i = 0; i < 5; i++) {
+    const a = prompt(note + text, def);
+    if (a === null) return null;
+    const t = String(a).trim();
+    if (valid.test(t)) return t;
+    note = 'Not an answer to this question: "' + t.slice(0, 40) + '". ' + hint + '\n\n';
+  }
+  return null;
+}
+// PURE: the name a worker keeps a P-1 state under — the entry, and a fingerprint of
+// what follows E(n) on its line of the numbers file ("/PRODUCT"; nothing; or, where the
+// product could not be formed, the number itself).
+function pm1StateName(e, parts) {
+  if (!e || e.n == null || !Array.isArray(parts) || !parts.length) return null;
+  const tail = parts.length > 1 ? parts.slice(1).join('') : (parts[0] === e.val ? '' : String(parts[0]));
+  return 'E' + e.n + '_' + _hashStr(tail);
+}
+// The number a worker tries GMP-ECM's save-and-continue on before relying on it: 62
+// digits, the product of two primes q with (q − 1)/2 prime, so P-1 finds nothing in it.
+const PM1_TRY_NUMBER = '73887991202896383726531607365537042890761996508511299905857061';
+// What a worker keeps of GMP-ECM's output, and what of that goes to the import file.
+// POSIX patterns (grep -E has no \d): the Windows lines have their own, in PCRE.
+const SH_KEEP = 'Input number|Using B1|Run [0-9]+ out of|Step [0-9] took|Found .*factor|Factor found|cofactor';
+const SH_IMP  = 'Input number|Using B1|Run [0-9]+ out of|Step [0-9] took|Found .*factor|Factor found';
+// PURE: the lines a Linux worker needs before its first P-1 run.
+//
+// pm1 runs in the worker's own shell, and nothing of bash stands in the pipe GMP-ECM
+// writes to: get-ecm.ps1 -Finish stops the worker scripts and lets the runs in progress
+// end, and a run whose reader was a part of the script would lose its output there.
+// So what came of a run is read afterwards — from the import file and the exit status.
+function pm1ShellLines() {
+  const filt = "grep -E --line-buffered '" + SH_KEEP + "' | tee >(cat >&2) | grep -E --line-buffered '" + SH_IMP + "' >> \"$imp\"";
+  return [
+    '# -- P-1 keeps its stage 1 ---------------------------------------------------',
+    '# A P-1 run leaves the state of its stage 1 in a file, and the next, higher B1 on',
+    '# the same number continues from it instead of starting again. A run stopped in',
+    '# its stage 2 keeps its stage 1 that way; stopped earlier it starts again, as it',
+    '# always did (GMP-ECM writes within stage 1 only for the part of a B1 above 50',
+    '# million). One file per number, in a folder of its own, so that clearing this',
+    '# folder between batches leaves it be. Delete that folder and every P-1 run',
+    '# simply starts from the beginning again.',
+    'PM1_DIR="${ECM_SAVE_DIR:-$HOME/ecm_save}"',
+    'mkdir -p "$PM1_DIR" 2>/dev/null',
+    '# The B1 a state file has reached - nothing, unless the file is whole.',
+    "pm1_at() { [ -f \"$1\" ] && sed -n '1s/^METHOD=P-1; B1=\\([0-9][0-9]*\\); N=[0-9][0-9]*; X=0x[0-9a-fA-F][0-9a-fA-F]*;$/\\1/p' \"$1\" 2>/dev/null; }",
+    '# Tried once, on a small number, before anything depends on it: does this GMP-ECM',
+    '# write a state as it is read here, and take a run up from it? If it does not - an',
+    '# old version, another build - every P-1 run of this script is a plain run.',
+    'pm1_try() {',
+    '  local a="$PM1_DIR/.try.$$.a" b="$PM1_DIR/.try.$$.b" ok=1',
+    '  rm -f "$a" "$b"',
+    "  echo " + PM1_TRY_NUMBER + " | \"$ECM\" -pm1 -chkpnt \"$a\" 1000 >/dev/null 2>&1",
+    // grep without -q: with it grep leaves at the first match, and GMP-ECM, writing its
+    // next line into a closed pipe, is killed before it has written the state.
+    "  if [ \"$(pm1_at \"$a\")\" = 1000 ] && \"$ECM\" -v -pm1 -resume \"$a\" -chkpnt \"$b\" 2000 2>&1 | grep 'Using B1=1000-2000' >/dev/null && [ \"$(pm1_at \"$b\")\" = 2000 ]; then ok=0; fi",
+    '  rm -f "$a" "$b"; return $ok',
+    '}',
+    'PM1_OFF=',
+    'if [ -d "$PM1_DIR" ] && [ -w "$PM1_DIR" ] && ! pm1_try; then',
+    '  PM1_OFF="this GMP-ECM does not keep and continue a state as expected"',
+    '  echo "NOTE: $PM1_OFF - P-1 runs are made in full." >&2',
+    'fi',
+    '# A checkpoint that is whole, and as far on as the kept state, takes its place.',
+    'pm1_take() { local t s; t=$(pm1_at "$2"); s=$(pm1_at "$1"); if [ -n "$t" ] && { [ -z "$s" ] || [ "$t" -ge "$s" ]; }; then mv -f "$2" "$1"; else rm -f "$2"; fi; }',
+    '# Room for another state? One is some 2 bytes per digit of its number - 250 KB for',
+    '# the largest - and all of them together about 2 GB. Below 1 GB free, none is kept:',
+    '# a full disk would cost the results themselves.',
+    "pm1_room() { local kb; kb=$(df -Pk \"$PM1_DIR\" 2>/dev/null | awk 'NR==2 { print $4 }'); [ -z \"$kb\" ] || [ \"$kb\" -ge \"${PM1_MIN_FREE_KB:-1048576}\" ]; }",
+    'pm1() {   # pm1 <numbers file> <line> <B1> <state name> <import file>',
+    '  local nums=$1 line=$2 b1=$3 imp=$5 S T at f sz st=0 ran= why=$PM1_OFF',
+    '  if [ -n "$why" ]; then :',
+    '  elif ! { [ -d "$PM1_DIR" ] && [ -w "$PM1_DIR" ]; }; then why="no folder to keep it in ($PM1_DIR)"',
+    '  elif ! pm1_room; then why="less than 1 GB free on the disk"',
+    '  fi',
+    '  if [ -n "$why" ]; then          # the plain run - and the import is told why, so that nobody has to look here',
+    '    echo "# no state: $why" | tee -a "$imp" >&2',
+    '    sed -n "${line}p" "$nums" | "$ECM" -v -pm1 "$b1" 2>&1 | ' + filt,
+    '    return',
+    '  fi',
+    '  S="$PM1_DIR/pm1_$4.sav"; T="$PM1_DIR/pm1_$4.chk"',
+    '  # States of this entry under another name are of a number it no longer is.',
+    '  for f in "$PM1_DIR/pm1_${4%_*}_"*; do [ "$f" = "$S" ] || [ "$f" = "$T" ] || rm -f "$f"; done',
+    '  pm1_take "$S" "$T"                          # what a stopped run left is further on',
+    '  at=$(pm1_at "$S")',
+    '  if [ -n "$at" ] && [ "$at" -le "$b1" ]; then',
+    '    sz=$(wc -c < "$imp")',
+    '    "$ECM" -v -pm1 -resume "$S" -chkpnt "$T" "$b1" 2>&1 | ' + filt,
+    '    st=${PIPESTATUS[0]}',
+    '    # No run came of it - GMP-ECM passes over a file it cannot use, with nothing',
+    '    # said and exit status 0, or dies on it: that state goes, and the run is made in full.',
+    "    if tail -c +$((sz + 1)) \"$imp\" | grep -q 'Using B1='; then ran=1; else rm -f \"$S\" \"$T\"; fi",
+    '  fi',
+    '  if [ -z "$ran" ]; then',
+    '    # (Also where the kept state is beyond this B1: it stays - pm1_take below does',
+    '    # not put a checkpoint that is behind it in its place.)',
+    '    sed -n "${line}p" "$nums" | "$ECM" -v -pm1 -chkpnt "$T" "$b1" 2>&1 | ' + filt,
+    '    st=${PIPESTATUS[1]}',
+    '  fi',
+    '  pm1_take "$S" "$T"',
+    '  # A factor (bit 2 of GMP-ECM\'s exit status; 8 is "the number itself"): the number is',
+    '  # another one now, and this state is not of it. From 128 up the status is a signal',
+    '  # that ended GMP-ECM - 143 for a plain kill, which has that bit set - and says',
+    '  # nothing of a find: the state stays.',
+    '  if [ "$st" -lt 128 ] && { [ $((st & 2)) -ne 0 ] || [ "$st" -eq 8 ]; }; then rm -f "$S"',
+    '  elif [ "$st" -eq 0 ] && [ "$(pm1_at "$S")" = "$b1" ]; then echo "# kept: P-1 stage 1 to B1=$b1" | tee -a "$imp" >&2',
+    '  fi',
+    '}',
+    '',
+  ];
+}
+
 // Export the fastest recommended ECM/P-1/P+1 runs across all numbers as runnable
 // GMP-ECM commands + a human summary. Ranked by value (odds/time), capped at a
 // user-chosen count (asked for at export time, default/remembered value 1000).
@@ -7245,7 +7501,8 @@ function singleShText(lines, importFile, runs) {
     // Prefer a local ./ecm binary, else whatever is on PATH — mirrors the
     // Windows script's ".\\ecm.exe else ecm.exe" resolution.
     'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)\n' +
-    'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install with: sudo apt-get install -y gmp-ecm"; exit 1; }\n\n';
+    'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install with: sudo apt-get install -y gmp-ecm"; exit 1; }\n\n' +
+    (runs.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines().join('\n') + '\n' : '');
   const footer =
     '\necho\n' +
     'grep -E "Found|Factor found" ' + importFile + ' > ecm_factors.log 2>/dev/null\n' +
@@ -7526,6 +7783,14 @@ function serverNotes(isSh, cores, ext, opts) {
           ...blocks.flat(),
           'Then use "Import ECM results" in the app — it takes all of them at once.',
           '',
+          'P-1 runs keep the state of their stage 1 on the server, in ~/ecm_save — one file',
+          'per number — and the next, higher P-1 run on a number continues from it. A P-1',
+          'run stopped during its stage 2 keeps its stage 1 too; stopped earlier it starts',
+          'again, as before. Leave that folder where it is. Deleting it loses nothing but',
+          'time: every P-1 run then starts from the beginning again. A file is some 2 bytes',
+          'per digit of its number (250 KB for the largest; about 2 GB once every number',
+          'has one), and none is written while less than 1 GB is free on that disk.',
+          '',
           ...closing].join('\n') + '\n';
 }
 
@@ -7601,10 +7866,12 @@ function ecmRunSteps(isSh, cores, ext, opts) {
 //
 // "t25" is a curve count giving about 63% odds of finding a 25-digit factor: the
 // convention is 1-1/e, not certainty. So after a t25 run "no factor below 10^25" is
-// barely better than a coin flip, while "no factor below 10^19" is 95% sound,
+// barely better than a coin flip, while "no factor below 10^22" is 95% sound,
 // because the same curves detect smaller factors far more reliably:
 //
-//     t25 curve count  ->  10d: 100%   18d: 98.8%   20d: 94.5%   25d: 63.2%
+//     t25 curve count  ->  20d: 100%   22d: 98.8%   23d: 93.7%   25d: 63.2%
+//
+// (An earlier version of the ECM model put that depth at t19; tests.js pins t22.)
 //
 // Anything reasoning from the nominal level overstates what was established. This
 // returns the largest size the run is CONF-confident about, which is the figure the
@@ -7645,8 +7912,8 @@ function completionOdds(cofactorDigits, factorDigits, clearedDigits) {
   // probabilistic — the standard curve count for level t finds a t-digit factor
   // only about 63% of the time — so "ran a t25 job" does not mean "nothing below
   // 10^25 remains". confidentlyCleared answers the honest question instead: at what
-  // depth do these curves reach COMPLETION_CONF? For a t25 job that is nearer t19,
-  // and reasoning from 25 would overstate what the run bought.
+  // depth do these curves reach COMPLETION_CONF? For a t25 job that is t22, and
+  // reasoning from 25 would overstate what the run bought.
   //
   // Everything below therefore reasons from a depth we are confident about, which
   // is what makes the two claims legitimate:
@@ -8000,6 +8267,26 @@ async function exportNextRuns() {
   if (!coresPerMachine.length) coresPerMachine = [1];
   const totalCores = coresPerMachine.reduce((a, b) => a + b, 0);
 
+  // ── Target platform ─────────────────────────────────────────────────────────
+  // Windows .bat (cmd + PowerShell) or Linux .sh (bash). Remembered between
+  // exports since it's a standing property of where the work gets run.
+  // Asked BEFORE the runs are planned, because the plan depends on it: a kept P-1
+  // stage 1 is on YOUR Linux server (pm1ShellLines), and only a run made there
+  // continues from it. A Windows batch, or a contributor's machine, gets the P-1
+  // steps of a full run — and their price.
+  const PLATFORM_KEY = 'eulerFDB_exportPlatform_v1';
+  const prevPlatform = localStorage.getItem(PLATFORM_KEY) || 'bat';
+  const platAns = promptChoice(
+    'Target platform for the run scripts?\n\n' +
+    '  "win"    = Windows .bat (cmd + PowerShell, ecm.exe)\n' +
+    '  "linux"  = Linux .sh (bash, ecm)\n\n' +
+    'Scripts are generated natively for the platform you pick — no conversion step.',
+    prevPlatform === 'sh' ? 'linux' : 'win', PLATFORM_ANSWER, 'Answer win or linux.');
+  if (platAns === null) return; // cancelled
+  const isSh = /^(linux|sh|bash|l)$/i.test(platAns.trim());
+  localStorage.setItem(PLATFORM_KEY, isSh ? 'sh' : 'bat');
+  const keptHere = isSh && !isVisitor();
+
   const queuedNow = (queueMode === 'contributor' || queueMode === 'add') ? activeQueuedRuns(loadQueue(), Date.now()) : [];
   const ecmData = queuedNow.length ? withQueued(loadECM(), queuedNow) : loadECM();
   const runs = [];
@@ -8037,7 +8324,7 @@ async function exportNextRuns() {
       let recs;
       // From the shared plan cache — warmed in idle time, so usually instant. A
       // contributor's export plans around your queue: other runs, its own key.
-      try { recs = planForEntry(e.n, runDigits, ecmData[String(e.n)] || [], sieveDepthDigits(e.n)); }
+      try { recs = planForEntry(e.n, runDigits, keptHere ? (ecmData[String(e.n)] || []) : withoutKept(ecmData[String(e.n)] || []), sieveDepthDigits(e.n)); }
       catch(_) { continue; }
       if (!recs || !recs.length) continue;
       // Only entries we ASKED about and got nothing for. Never having asked is not
@@ -8050,6 +8337,7 @@ async function exportNextRuns() {
           method: r.method, b1: r.b1, b2: r.b2, rawB1: r.rawB1, rawB2: r.rawB2,
           curves: r.curves, rawCurves: r.rawCurves,
           gain: recGain(r), cpuTime: r.cpuTime || 0, targetDigits: r.targetDigits,
+          ...(r.resumeFrom > 0 ? { resumeFrom: r.resumeFrom } : {}),   // a P-1 run priced as continued (pm1ResumeFrom)
         });
       }
     }
@@ -8081,12 +8369,13 @@ async function exportNextRuns() {
   // entries — the small-cofactor tail rather than the 57,000-digit monsters where
   // a find advances nothing measurable.
   const GOAL_COMPLETE = /^(c|complete|completion|2)$/i.test(
-    (prompt('Rank runs by:\n\n'
+    (promptChoice('Rank runs by:\n\n'
       + '  1 = factors found  (default — best for contributing to FactorDB)\n'
       + '  2 = COMPLETING a number  (favours small cofactors, where a find can '
       + 'actually finish the factorisation)\n\n'
       + 'Most entries here have cofactors far too large to ever complete by ECM, so '
-      + 'option 2 will produce a much shorter and very different list.', '1') || '1').trim());
+      + 'option 2 will produce a much shorter and very different list.', '1', RANK_ANSWER,
+      'Answer 1 (factors found) or 2 (completing a number).') || '1').trim());
 
   const eff = r => (r.gain / Math.max(r.cpuTime, 1))
     * (r.fdbUnknown ? FDB_WEIGHT : 1)
@@ -8155,25 +8444,13 @@ async function exportNextRuns() {
       cofValCache.set(r.n, v);
     }
     r.val = v;
+    // The file a Linux worker keeps this number's P-1 stage 1 in (see pm1StateName).
+    if (r.method === 'P-1' && v) r.pm1State = pm1StateName(r.entry, v);
   }
 
   // Resolve B1/B2 to plain integers for the command line.
   const b1int = r => Math.round(r.rawB1 || 0);
 
-  // ── Target platform ─────────────────────────────────────────────────────────
-  // Windows .bat (cmd + PowerShell) or Linux .sh (bash). Remembered between
-  // exports since it's a standing property of where the work gets run.
-  const PLATFORM_KEY = 'eulerFDB_exportPlatform_v1';
-  const prevPlatform = localStorage.getItem(PLATFORM_KEY) || 'bat';
-  const platAns = prompt(
-    'Target platform for the run scripts?\n\n' +
-    '  "win"    = Windows .bat (cmd + PowerShell, ecm.exe)\n' +
-    '  "linux"  = Linux .sh (bash, ecm)\n\n' +
-    'Scripts are generated natively for the platform you pick — no conversion step.',
-    prevPlatform === 'sh' ? 'linux' : 'win');
-  if (platAns === null) return; // cancelled
-  const isSh = /^(linux|sh|bash|l)$/i.test(platAns.trim());
-  localStorage.setItem(PLATFORM_KEY, isSh ? 'sh' : 'bat');
   // The server the steps are for — remembered, so their commands come ready to paste.
   let login = '';
   if (isSh) {
@@ -8257,8 +8534,16 @@ async function exportNextRuns() {
     // this wrong wouldn't error — it would silently drop the "Run N out of M"
     // and "Step N took" lines, which are exactly what curve counting and the
     // timing calibration depend on.
-    const keep = 'Input number|Using B1|Run [0-9]+ out of|Step [0-9] took|Found .*factor|Factor found|cofactor';
-    const imp  = 'Input number|Using B1|Run [0-9]+ out of|Step [0-9] took|Found .*factor|Factor found';
+    const keep = SH_KEEP, imp = SH_IMP;
+    // A P-1 run that keeps its stage 1, and continues from the one kept (pm1ShellLines).
+    if (r.method === 'P-1' && r.pm1State && /^E\d+_[0-9a-z]+$/.test(r.pm1State)) {
+      return [
+        `echo`,
+        `echo "[${q(label)}] ${q(note)}"`,
+        `echo '# run ${q(label)} ${q(note)}' >> ${importFile}`,
+        `pm1 ${numbersFile} ${idx + 1} ${b1int(r)} ${r.pm1State} ${importFile}`,
+      ];
+    }
     return [
       `echo`,
       `echo "[${q(label)}] ${q(note)}"`,
@@ -8406,6 +8691,7 @@ async function exportNextRuns() {
           'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)',
           'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install: sudo apt-get install -y gmp-ecm"; exit 1; }',
           '',
+          ...(myRuns.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines() : []),
         ] : [
           '@echo off',
           'rem Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
@@ -8473,6 +8759,8 @@ async function exportNextRuns() {
         + ' cores (a sixth of each machine, so their stage 2 cannot exhaust memory) · busiest of those cores '
         + fmtCpuTime(longest(lanes)) + (others.length ? ', busiest other core ' + fmtCpuTime(longest(others)) : ''));
     }
+    const keeping = isSh ? top.filter(r => r.method === 'P-1' && r.pm1State) : [];
+    if (keeping.length) sum.push(pm1ExportNote(keeping.length, keeping.filter(r => r.resumeFrom > 0).length));
   }
   if (budget.kind === 'time') {
     sum.push('Budget: ' + fmtCpuTime(budget.seconds) + ' requested · '
@@ -8813,10 +9101,22 @@ function fdbResultsTooBigAdvice(name, bytes) {
     + 'Shrink it first (it keeps every factor; it drops the unfactored cofactors this import discards anyway):\n\n'
     + '    python euler.py slim ' + name + '\n\nthen import it again.';
 }
+// PURE: when FactorDB gave a results-file answer, in ms: the record's "at" (whole
+// seconds, written by euler.py check since 14 Dec 2026), or null where it has none —
+// or one that cannot be true: before 2017, more than a day ahead, not a whole number.
+// Up to a day ahead is another machine's clock, and is read as now.
+function fdbResultAnsweredAt(rec, now) {
+  const at = rec ? rec.at : null;
+  if (typeof at !== 'number' || !Number.isInteger(at)) return null;
+  const ms = at * 1000;
+  if (ms < Date.UTC(2017, 0, 1) || ms > now + 86400000) return null;
+  return Math.min(ms, now);
+}
 // PURE: does this text look like `euler.py check` results ({"E123": {"status": ...}})?
 function looksLikeFdbResults(text) {
   return /^\s*\x7b\s*"E?\d+"\s*:\s*\x7b[^\x7b\x7d]*"status"/.test(String(text).slice(0, 4000));   // \x7b \x7d: braces
 }
+function fmtAnswerDay(ms) { try { return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; } catch (e) { return '?'; } }
 async function _importFDBResults(file) {
   if (file && file.size > FDB_RESULTS_MAX_BYTES) { alert(fdbResultsTooBigAdvice(file.name || 'the file', file.size)); return; }
   let data;
@@ -8835,6 +9135,16 @@ async function _importFDBResults(file) {
   }
   showAllEntriesFor('the FactorDB import');
   let applied = 0, skipped = 0, notFound = 0, biggest = 0;
+  // WHEN each answer was given. FactorDB's answers used to be stamped with the moment of
+  // the import, so a results file left over from an earlier check, imported late, made
+  // its old answers look like the newest — and "FactorDB's newer answer wins"
+  // (mergeFactorRecords) then acted on them: an old "partly factored" could take back a
+  // last factor FactorDB had since confirmed. Now each answer is dated by its own "at";
+  // a file from an older euler.py, which has none, by the file — the last time it was
+  // written, which none of its answers can be later than.
+  const now = Date.now();
+  const fileAt = (file && Number.isFinite(file.lastModified) && file.lastModified > 0) ? Math.min(file.lastModified, now) : now;
+  let untimed = 0, older = 0;
   const all = Object.entries(data);
   // Each result's factors are checked against E(n) as it is applied: the values of
   // the entries this file names are loaded for that — those, not all of them.
@@ -8862,8 +9172,16 @@ async function _importFDBResults(file) {
     // factored entry's record down to CF.
     if (!rec || typeof rec.status !== 'string' || !FDB_RESULT_STATUSES.includes(rec.status)
         || (rec.factors != null && !Array.isArray(rec.factors))) { skipped++; continue; }
+    let at = fdbResultAnsweredAt(rec, now);
+    if (at == null) { at = fileAt; untimed++; }
+    // An answer older than the one FactorDB already gave here is left out: the newer one
+    // stands — the same rule as when two machines' records meet. Not asked about:
+    // "replace it anyway" would be undone by the next pull from a machine that has the
+    // newer answer, and a newer answer is the better word on what FactorDB knows now.
+    const here = fdbAnswer(fdbCache[fdbKeyOf(n)]);
+    if (here && here.at > at) { older++; continue; }
     try {
-      applyFdbResult({ status: rec.status, factors: rec.factors || [], id: rec.id }, n, entry.val);
+      applyFdbResult({ status: rec.status, factors: rec.factors || [], id: rec.id }, n, entry.val, at);
       applied++;
       if (entry.val.length > biggest) biggest = entry.val.length;
     } catch(e) { logSwallowed('importFDBResults/apply:' + n, e); skipped++; }
@@ -8885,11 +9203,16 @@ async function _importFDBResults(file) {
   allEntries = buildEntries(); replayFDBCache(); applyFilters(); renderStats();
   markDirty('imported FactorDB results');
   addLog('Imported ' + applied + ' FactorDB results from euler.py check'
+    + (older ? ' · ' + older + ' older than the answer already here, left out' : '')
+    + (untimed ? ' · ' + untimed + ' without an answer time, dated by the file (' + fmtAnswerDay(fileAt) + ')' : '')
     + (cleared ? ' · ' + cleared + ' submission(s) confirmed and cleared' : ''), 'ok');
   alert('Imported ' + applied + ' result(s).'
     + (biggest ? '\n\nLargest was ' + biggest.toLocaleString() + ' digits.' : '')
     + (notFound ? '\n' + notFound + ' referred to entries not present here.' : '')
-    + (skipped ? '\n' + skipped + ' skipped (unreadable or no status).' : ''));
+    + (skipped ? '\n' + skipped + ' skipped (unreadable or no status).' : '')
+    + (older ? '\n' + older + ' left out: FactorDB had already answered those later — the newer answer stands.' : '')
+    + (untimed ? '\n\n' + untimed + ' answer(s) carry no time of their own (an euler.py from before 14 December wrote them):'
+        + ' dated by the file instead, ' + fmtAnswerDay(fileAt) + '. Run checks with the euler.py that came with this page.' : ''));
 }
 
 // `text` is a string, or a list of strings written one after another (a large file is
@@ -9652,10 +9975,10 @@ function importECMResults() {
 // Read one or more dropped/picked files, concatenate them (each GMP-ECM run block
 // is self-contained, starting at "Input number is", so files can simply be joined),
 // and process once — giving a single combined summary instead of N separate alerts.
-// Restore an ECM store from a results_ecm.json — the file the sync pushes to
-// GitHub, and the only backup of this data that exists.
+// Restore runs from a JSON file — a data/ecm-NNNNN.json as the sync writes them, or a
+// results_ecm.json of the layout before data/ (same shape: { ecm: { n: [runs] } }).
 //
-// Until now the sole way this file could get back into the app was a GitHub pull.
+// Once, the sole way such a file could get back into the app was a GitHub pull.
 // If the browser's copy was lost or reset and the repo was not ahead, the export
 // sitting on disk was unreadable: "Import ECM results" only parses GMP-ECM console
 // output, so feeding it this file matched no run blocks and imported nothing,
@@ -9674,8 +9997,8 @@ function importEcmJson(text, label) {
   const remote = (parsed && typeof parsed === 'object' && parsed.ecm && typeof parsed.ecm === 'object')
     ? parsed.ecm : parsed;
   if (!remote || typeof remote !== 'object' || Array.isArray(remote)) {
-    alert('That JSON has no ECM data in it.\n\nExpected either a results_ecm.json '
-      + '(an object with an "ecm" key) or a bare map of E(n) → attempts.');
+    alert('That JSON has no ECM data in it.\n\nExpected a file of runs — a data/ecm-….json from your repository or an old '
+      + 'results_ecm.json (an object with an "ecm" key) — or a bare map of E(n) → attempts.');
     return;
   }
   // Only what is sound goes in — see cleanEcmImport. (The check that follows used to
@@ -9737,7 +10060,7 @@ function importEcmFromFiles(files) {
   if (huge) { alert(fdbResultsTooBigAdvice(huge.name, huge.size)); return; }
   const readers = files.map(f => new Promise((resolve) => {
     const reader = new FileReader();
-    reader.onload  = () => resolve({ name: f.name, text: String(reader.result || ''), success: true });
+    reader.onload  = () => resolve({ name: f.name, text: String(reader.result || ''), success: true, lastModified: f.lastModified });
     reader.onerror = () => resolve({ name: f.name, text: '', success: false });
     reader.readAsText(f);
   }));
@@ -9760,7 +10083,7 @@ function importEcmFromFiles(files) {
     const fdbFiles  = nonEmpty.filter(r => looksJson(r.text) && looksLikeFdbResults(r.text));
     const jsonFiles = nonEmpty.filter(r => looksJson(r.text) && !looksLikeFdbResults(r.text));
     const logFiles  = nonEmpty.filter(r => !looksJson(r.text));
-    for (const r of fdbFiles) await importFDBResults({ name: r.name, size: r.text.length, text: async () => r.text });
+    for (const r of fdbFiles) await importFDBResults({ name: r.name, size: r.text.length, text: async () => r.text, lastModified: r.lastModified });
     for (const r of jsonFiles) importEcmJson(r.text, r.name);
     if (!logFiles.length) return;
 
@@ -9788,7 +10111,18 @@ function parseEcmLogBlocks(text) {
   const blocks = [];
   let cur = null;
   const reInput = /Input number is\s+(\S.*?)\s*\((\d+)\s*digits?\)/;
-  const reUsing = /Using B1=([0-9.eE+]+)(?:,\s*B2=([0-9.eE+\-]+))?/;
+  // "Using B1=3000000, B2=..." — or, for a run that CONTINUES an earlier one from its
+  // saved stage 1, "Using B1=3000000-15000000, B2=...": the B1 already done, then the B1
+  // of this run. Read with the old pattern, such a line gave the OLD B1 and no B2: the
+  // run was booked as the earlier one again, so the page went on asking for it.
+  const reUsing = /Using B1=(?:([0-9.eE+]+)-)?([0-9.eE+]+)(?:,\s*B2=([0-9.eE+\-]+))?/;
+  // What GMP-ECM prints before a continued run; in a raw log it names the method.
+  const reResuming = /Resuming (ECM|P-1|P\+1) residue/;
+  // Written by a worker after a P-1 run whose stage 1 it has kept (see pm1ShellLines).
+  const reKept = /^\s*#\s*kept:\s*P-1 stage 1 to B1=(\d+)\b/;
+  // …and before a P-1 run it made WITHOUT keeping one: why not. Counted per reason.
+  const reNoState = /^\s*#\s*no state:\s*(.{1,200}?)\s*$/;
+  const noState = new Map();
   const reRun   = /Run\s+(\d+)\s+out of\s+(\d+)/;
   const reSigma = /sigma=\d+:(\d+)/;          // unique per curve — used to sum/dedup
   const reMethod= /\[(ECM|P-1|P\+1)\]/;
@@ -9828,6 +10162,9 @@ function parseEcmLogBlocks(text) {
       lastCommentTag = (mm[1].trim().split(/\s+/)[0] || '?').slice(0, 12);
     }
     if ((mm = reMethod.exec(ln))) { lastMethod = mm[1]; lastMethodKnown = true; } // GMP-ECM [METHOD] header (if present)
+    // After the header, which for a continued run says "[ECM]" unless -pm1 was given too.
+    if ((mm = reResuming.exec(ln))) { lastMethod = mm[1]; lastMethodKnown = true; }
+    if ((mm = reNoState.exec(ln))) noState.set(mm[1], (noState.get(mm[1]) || 0) + 1);
     if ((mm = reInput.exec(ln))) {
       const rawNum = mm[1];
       const declaredDigits = parseInt(mm[2]) || rawNum.replace(/[^0-9]/g, '').length;
@@ -9843,6 +10180,8 @@ function parseEcmLogBlocks(text) {
         sigmas: new Set(), pendingSigma: null, factors: new Map(), hadProgress: false,
         timeMs: 0,          // real measured time for THIS run only (calibration input)
         sawStep2: false,    // whether stage 2 completed at all (P±1 completeness check)
+        resumedFrom: null,  // the B1 a continued run started from ("Using B1=old-new")
+        kept: null,         // the B1 to which the worker says it kept this run's stage 1
         tag: lastCommentTag,
       };
       blocks.push(cur);
@@ -9857,9 +10196,14 @@ function parseEcmLogBlocks(text) {
       cur.timeMs  += ms; // same measurement, attributed to this run for calibration
     }
     if (reStep2.test(ln)) { cur.sawStep2 = true; cur.curves = Math.max(cur.curves, cur.runNo); }
+    if ((mm = reKept.exec(ln))) cur.kept = mm[1];
     if ((mm = reUsing.exec(ln))) {
-      if (cur.b1 == null) cur.b1 = mm[1];
-      if (mm[2] && cur.b2 == null) cur.b2 = mm[2];
+      if (cur.b1 == null) { cur.b1 = mm[2]; if (mm[1] != null) cur.resumedFrom = mm[1]; }
+      if (mm[3] && cur.b2 == null) cur.b2 = mm[3];
+      // A continued P±1 run prints no "x0=" (and no sigma): with neither a header nor a
+      // run comment to name its method, it is left unidentified too — it used to be
+      // taken for one ECM curve.
+      if (mm[1] != null && !/sigma=/.test(ln) && cur.method === 'ECM' && !cur.methodKnown) cur.method = null;
       // P-1 and P+1 both print "x0=" on this line (and "polynomial x^1"): the line
       // cannot tell them apart — only the "[P-1]"/"[P+1]" header or the run comment
       // can. With neither (a -q log, or a cut one), the block is left unidentified
@@ -9905,9 +10249,33 @@ function parseEcmLogBlocks(text) {
       cur.factors.delete(cur.number);
     }
   }
-  return { blocks, totalTimeMs };
+  return { blocks, totalTimeMs, noState };
 }
 
+// PURE: the B1 a continued P-1 run took up from, or 0 — only P-1 is ever continued by
+// this page's workers, and a "from" that is no bound, or beyond the run's own B1, is none.
+function resumedFromOf(blk) {
+  if (!blk || blk.method !== 'P-1' || blk.resumedFrom == null || !usableBound(blk.resumedFrom)) return 0;
+  const from = parseB1(blk.resumedFrom), b1 = parseB1(blk.b1);
+  return from > 0 && from <= b1 ? from : 0;
+}
+// PURE: what an import says of its P-1 runs' saved states — nothing when there is nothing to say.
+function pm1ImportNote(continued, kept) {
+  const parts = [];
+  if (continued > 0) parts.push(continued + ' continued from a kept stage 1');
+  if (kept > 0) parts.push(kept + ' left ' + (kept === 1 ? 'its' : 'their') + ' stage 1 for the next step');
+  return parts.length ? ' (' + parts.join(', ') + ')' : '';
+}
+// PURE: the import's line on P-1 runs a worker made without keeping their stage 1 —
+// its own reasons, most frequent first. Text from a file: cut to size, and it goes
+// into an alert and the log as text, never as markup.
+function pm1NoStateNote(noState) {
+  const all = [...noState.entries()].sort((a, b) => b[1] - a[1]);
+  const n = all.reduce((t, e) => t + e[1], 0);
+  return 'P-1 stage 1 NOT kept on the server for ' + n + ' run' + (n === 1 ? '' : 's') + ': '
+    + all.slice(0, 3).map(([why, c]) => String(why).slice(0, 120) + (all.length > 1 ? ' (' + c + ')' : '')).join('; ')
+    + (all.length > 3 ? '; …' : '');
+}
 // PURE: is this a B1 a run can have been made with — a finite number from 2 up?
 function usableBound(b1) { const v = parseB1(b1); return Number.isFinite(v) && v >= 2 && v <= 1e15; }
 // PURE: what of a runs file (a results_ecm.json, or a hand-made map) can be merged.
@@ -9935,7 +10303,7 @@ function cleanEcmImport(remote, isEntry) {
         && (a.sigmas == null || (Array.isArray(a.sigmas) && a.sigmas.every(x => typeof x === 'string')))
         && (a.xs == null || (Array.isArray(a.xs) && a.xs.every(x => typeof x === 'string')))
         && (a.ms == null || (typeof a.ms === 'number' && Number.isFinite(a.ms) && a.ms >= 0))
-        && ['poly', 'I', 'tool', 'source', 'note', 'date', 'lastRun'].every(f => a[f] == null || typeof a[f] === 'string');
+        && ['poly', 'I', 'tool', 'source', 'note', 'date', 'lastRun', 'from', 'kept'].every(f => a[f] == null || typeof a[f] === 'string');
       if (ok) runs.push(a); else droppedRuns++;
     }
     if (runs.length) ecm[k] = runs;
@@ -10011,7 +10379,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   const normalizedKeys = new Set();
   const queueTouched = new Set();   // runs your own results came back for (see releaseQueued)
 
-  const { blocks, totalTimeMs } = parseEcmLogBlocks(text);
+  const { blocks, totalTimeMs, noState } = parseEcmLogBlocks(text);
 
   if (!blocks.length) {
     alert('No GMP-ECM run blocks found.\nExpected lines like "Input number is ... (NN digits)" and "Using B1=...".');
@@ -10032,6 +10400,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
 
   let runsRecorded = 0, factorsNew = 0, factorsDup = 0, unmatched = 0, fdbCompositeLookups = 0, killedRuns = 0, calibSamples = 0, inFlight = 0, unknownMethod = 0, badBound = 0;
   let ecmRuns = 0, pm1Runs = 0, pp1Runs = 0, totalCurves = 0;
+  let pm1Continued = 0, pm1Kept = 0;   // P-1 runs taken up from a kept stage 1; states the workers say they kept
   const summary = [];
   const dirtyN = new Set();
 
@@ -10140,8 +10509,11 @@ async function _processEcmLogText(text, sourceLabel, opts) {
         if (complete && usableCurves > 0) {
           const cofDig = getCofactorDigits(owner);
           if (cofDig && cofDig > 1) {
+            // A continued P-1 run is priced as one: its time holds only the stage 1
+            // from where it took up. Priced in full, every such run would teach the
+            // time model that P-1 here is faster than it is.
             const predicted = estimateCpuSecondsRaw(
-              blk.method, b1n, blk.b2 ? parseB1(blk.b2) : null, usableCurves, cofDig);
+              blk.method, b1n, blk.b2 ? parseB1(blk.b2) : null, usableCurves, cofDig, resumedFromOf(blk));
             if (predicted && predicted > 0) {
               if (recordCalibSample((blk.timeMs / 1000) / predicted, blk.tag)) calibSamples++;
             }
@@ -10160,6 +10532,12 @@ async function _processEcmLogText(text, sourceLabel, opts) {
       // filter. All three now agree, which is the point: whether two records
       // describe the same work cannot depend on which door the work came in by.
       const existing = ecmData[key].find(a => a.method === blk.method && parseB1(a.b1) === b1n);
+      // The worker's own word that this P-1 run's stage 1 is kept on its disk, to this
+      // B1 — recorded as the size of the number it belongs to, so the planner prices the
+      // next P-1 step from there for as long as the number has that size (see
+      // pm1ResumeFrom). Not for a contributor's run: that state is on THEIR machine.
+      const keptDigits = (blk.method === 'P-1' && !contrib && blk.kept != null && parseB1(blk.kept) === b1n
+        && blk.sawStep2 && !blk.factors.size && blk.declaredDigits > 0) ? String(blk.declaredDigits) : null;
       let seenGrew = false, before_ = 0, addedShareOut = 1;
       if (existing) {
         const curvesBefore = parseInt(existing.curves) || 0;
@@ -10248,6 +10626,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
           existing.lastRun = new Date().toISOString().slice(0, 10);
           if (!existing.date) existing.date = existing.lastRun;
         }
+        if (keptDigits && existing.kept !== keptDigits) existing.kept = keptDigits;
       } else {
         ecmData[key].push({
           method: blk.method,
@@ -10260,6 +10639,10 @@ async function _processEcmLogText(text, sourceLabel, opts) {
           // totals exact instead of modelled wherever it's present.
           ...(blk.timeMs > 0 && !contrib ? { ms: blk.timeMs } : {}),
           ...(contrib && blkSigmas.length ? { xs: blkSigmas.slice() } : {}),
+          // A run continued from a saved stage 1: the B1 it took up from. Its measured
+          // time covers only the rest, and is read that way (timeCorrections).
+          ...(resumedFromOf(blk) && !contrib ? { from: String(resumedFromOf(blk)) } : {}),
+          ...(keptDigits ? { kept: keptDigits } : {}),
           poly: '', I: '', tool: 'GMP-ECM', source: 'log',
           note: contrib ? 'contributed by ' + contrib.name : 'imported from log',
           date: new Date().toISOString().slice(0,10),
@@ -10272,7 +10655,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
       if (addedShareOut > 0) calibSampleFor();
       runsRecorded++;
       if (blk.method === 'ECM') { ecmRuns++; totalCurves += blkSigmas.length || blk.curves; }
-      else if (blk.method === 'P-1') pm1Runs++;
+      else if (blk.method === 'P-1') { pm1Runs++; if (resumedFromOf(blk) && !contrib) pm1Continued++; if (keptDigits) pm1Kept++; }
       else if (blk.method === 'P+1') pp1Runs++;
       dirtyN.add(owner.n);
     }
@@ -10372,7 +10755,11 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   // rather than spelled out per-occurrence in the detailed summary below.
   const statsParts = [];
   if (ecmRuns) statsParts.push(ecmRuns + ' ECM run' + (ecmRuns===1?'':'s') + (totalCurves ? ' (' + totalCurves.toLocaleString() + ' curves)' : ''));
-  if (pm1Runs) statsParts.push(pm1Runs + ' P-1');
+  // Said here so that it need not be looked for on the server: whether the workers'
+  // save-and-continue did its work shows in every import.
+  if (pm1Runs) statsParts.push(pm1Runs + ' P-1' + pm1ImportNote(pm1Continued, pm1Kept));
+  // …and when a worker made its P-1 runs WITHOUT keeping one, it wrote why (pm1ShellLines).
+  if (!contrib && noState && noState.size) statsParts.push(pm1NoStateNote(noState));
   if (pp1Runs) statsParts.push(pp1Runs + ' P+1');
   if (killedRuns) statsParts.push(killedRuns + ' interrupted before completing (not counted)');
   if (inFlight) statsParts.push(inFlight + ' P±1 run' + (inFlight === 1 ? '' : 's') + ' still in stage 2 (import again when done)');
@@ -10713,7 +11100,10 @@ function factorStandsAsPrime(n, f) {
   catch (e) { logSwallowed('factorStandsAsPrime/vouch', e); return false; }
 }
 
-function applyFdbResult(data, n, numberStr) {
+// answeredAt (ms): when FactorDB gave this answer — for a results file, the time
+// euler.py check wrote with it (fdbResultAnsweredAt). Left out: now, as for a live
+// lookup, which is answered at this moment.
+function applyFdbResult(data, n, numberStr, answeredAt) {
   const rawStatus = data.status || 'U';
   // FactorDB's documented statuses are C, CF, FF, P, PRP, U and Unit. 'UN' is
   // treated as fully-factored for historical reasons; anything else unrecognised
@@ -11018,7 +11408,7 @@ function applyFdbResult(data, n, numberStr) {
   if (['FF', 'CF', 'C', 'P', 'PRP'].includes(fdbSaid)) removeFdbUnknown(n);
 
   const cacheEntry = { status: verifiedStatus, factors: merged, timestamp: Date.now(), source, n,
-                       fdb: fdbSaid, fdbAt: Date.now(),
+                       fdb: fdbSaid, fdbAt: answeredAt > 0 ? answeredAt : Date.now(),
                        ...(fdbPrimes.length ? { fdbHas: fdbPrimes.slice() } : {}),
                        ...(fdbIdExact ? { fdbIdExact } : {}) };
   if (n != null) {                     // kept under the entry, not its number
@@ -12391,9 +12781,12 @@ let _planCache = new Map();
 function attemptsSig(att) {
   // Every field the coverage model reads: method, bounds, curves — and I, which
   // ecmProbForDigit uses too.
-  return (att || []).map(a => a.method + ':' + a.b1 + ':' + (a.b2 || '') + ':' + (a.curves || '') + ':' + (a.I || '')).join(',');
+  return (att || []).map(a => a.method + ':' + a.b1 + ':' + (a.b2 || '') + ':' + (a.curves || '') + ':' + (a.I || '') + (a.kept ? ':k' + a.kept : '')).join(',');
 }
 function planForEntry(n, digits, attempts, sd) {
+  // A kept P-1 stage 1 is on the owner's Linux server: a visitor's plans — and the
+  // runs a contributor exports from them — are those of full runs.
+  if (typeof isVisitor === 'function' && isVisitor()) attempts = withoutKept(attempts);
   const sig = digits + '|' + sd + '|' + attemptsSig(attempts);
   const hit = _planCache.get(n);
   if (hit && hit.sig === sig) return hit.recs;
@@ -13306,7 +13699,8 @@ function attemptCpuSeconds(a, digits) {
   if (!a) return 0;
   const b1n = parseB1(a.b1);
   const b2n = a.b2 ? parseB1(a.b2) : null;
-  return estimateCpuSeconds(a.method, b1n, b2n, a.curves, digits) || 0;
+  const from = (a.method === 'P-1' && a.from) ? parseB1(a.from) : 0;
+  return estimateCpuSeconds(a.method, b1n, b2n, a.curves, digits, from > 0 && from <= b1n ? from : 0) || 0;
 }
 // True when every attempt in the list carries a real measurement, so callers can
 // say whether a total is measured or estimated rather than implying precision.
@@ -13314,7 +13708,12 @@ function allMeasured(attempts) {
   return Array.isArray(attempts) && attempts.length > 0 && attempts.every(a => a && a.ms > 0);
 }
 
-function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits) {
+// resumeFromB1 (P-1 only): the B1 to which stage 1 is already done and kept — the run
+// continues from there, so only the rest of stage 1 is paid; stage 2 is paid in full.
+// Measured with GMP-ECM 7.0.7 on E(2498), 6,915 digits: stage 1 to 60,000 4.9 s, to
+// 300,000 25.3 s, and from the first's saved state to 300,000 20.1 s — the difference,
+// and the state it ends in is the same file, byte for byte.
+function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits, resumeFromB1) {
   if (!b1 || !cofactorDigits) return null;
   const d = cofactorDigits;
   const c = parseInt(curves) || 1;
@@ -13329,6 +13728,7 @@ function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits) {
   // P+1 run on a single AMD 7900 core: B1=1e7, d=289 → Step 1 = 4.45s.
   const k_s1 = 9.06e-11;
   const stage1 = methodCost * k_s1 * b1 * Math.pow(d, 1.5);
+  const done = (method === 'P-1' && resumeFromB1 > 0) ? Math.min(1, resumeFromB1 / b1) : 0;
 
   // Stage 2: scales with sqrt(B2/B1) and sqrt(d). When B2 isn't given explicitly,
   // GMP-ECM picks its own default that differs meaningfully by method (confirmed
@@ -13361,7 +13761,7 @@ function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits) {
     stage2 = stage1 * R * Math.sqrt((b2eff / b1) / (pm1DefaultB2(3e6) / 3e6));
   }
 
-  const perCurve = stage1 + stage2;
+  const perCurve = stage1 * (1 - done) + stage2;
 
   // P-1/P+1: single run (curves field ignored). ECM: multiplied by curve count.
   const isPM1 = method === 'P-1' || method === 'P+1';
@@ -13438,7 +13838,9 @@ function timeCorrections() {
       // YOUR curves only: a.ms is your time, so a contributor's curves (xs) are left out.
       const b1 = parseB1(a.b1), curves = pm1 ? 1 : (parseInt(a.curves) || 0) - ((a.xs || []).length);
       if (!b1 || curves <= 0) continue;
-      const raw = estimateCpuSecondsRaw(a.method, b1, a.b2 ? parseB1(a.b2) : null, curves, digits);
+      // A continued P-1 run's time is the rest of its stage 1 and its stage 2: priced as that.
+      const from = (a.method === 'P-1' && a.from) ? parseB1(a.from) : 0;
+      const raw = estimateCpuSecondsRaw(a.method, b1, a.b2 ? parseB1(a.b2) : null, curves, digits, from > 0 && from <= b1 ? from : 0);
       if (raw > 0) samples.push({ method: a.method, digits, b1, ratio: (a.ms / 1000) / raw, at });
     }
   }
@@ -13448,8 +13850,8 @@ function timeCorrections() {
 
 // Public entry point — same signature every existing caller already uses: the model,
 // times what runs like this one have actually taken on this machine.
-function estimateCpuSeconds(method, b1, b2, curves, cofactorDigits) {
-  const raw = estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits);
+function estimateCpuSeconds(method, b1, b2, curves, cofactorDigits, resumeFromB1) {
+  const raw = estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits, resumeFromB1);
   if (raw == null) return null;
   let tc = null;
   try { tc = timeCorrections(); } catch (e) { logSwallowed('estimate/timeCorrections', e); }
@@ -13509,6 +13911,37 @@ function fmtCpuTime(seconds) {
 // rounded to two decimals — ranked on that, every run under 0.005% scored exactly
 // zero and close runs tied.
 function recGain(r) { return r ? ((r.gainPct != null ? Number(r.gainPct) : parseFloat(r.gain)) || 0) : 0; }
+// PURE: the B1 from which the next P-1 run on a number of `digits` digits can continue,
+// or 0. That is the B1 of the highest P-1 run so far, when the worker that made it said
+// it kept that run's stage 1 (`kept`: the size of the number the state belongs to) and
+// the number still has that size. A factor found since makes the number smaller, and
+// the kept state — which is of the larger number — is not used: the worker names its
+// state files by the factors known, and starts afresh.
+// One digit of play, for the case where the size is an estimate (values not loaded):
+// the smallest factor these methods find takes far more than one digit off.
+function pm1ResumeFrom(attempts, digits) {
+  let top = null;
+  for (const a of attempts || []) {
+    if (!a || a.method !== 'P-1' || !a.b1) continue;
+    const b1 = parseB1(a.b1);
+    if (b1 > 0 && (!top || b1 > top.b1)) top = { b1, kept: a.kept };
+  }
+  if (!top || !top.kept || !(digits > 0)) return 0;
+  const k = parseInt(top.kept, 10);
+  return (k > 0 && Math.abs(k - digits) <= 1) ? top.b1 : 0;
+}
+// PURE: the runs as they are, but with no kept P-1 stage 1 — for plans of runs that
+// will be made where no state of yours is (a Windows batch, a contributor's machine).
+// The same list when nothing is to be taken out, so a plan cache keyed on it is kept.
+function withoutKept(attempts) {
+  if (!Array.isArray(attempts) || !attempts.some(a => a && a.kept)) return attempts || [];
+  return attempts.map(a => {
+    if (!a || !a.kept) return a;
+    const c = Object.assign({}, a);
+    delete c.kept;
+    return c;
+  });
+}
 function recommendNextRun(digits, attempts, provenDigits) {
   // No upper size limit. One stood at 100,000 digits — everything above about
   // E(26600), 4,311 entries by E(35000), got no plan: no tile footer, no estimate,
@@ -13667,6 +14100,10 @@ function recommendNextRun(digits, attempts, provenDigits) {
   };
   const priorP1  = bestExistingPm1('P-1');
   const priorPp1 = bestExistingPm1('P+1');
+  // Taken before the B1s below are rounded down: the next P-1 run continues from the
+  // real one.
+  const p1ResumeFrom = pm1ResumeFrom(pm1Attempts, digits);
+  const p1RealPrior = priorP1 ? priorP1.b1 : 0;          // …and the next step goes one level from the real one
   // Snap the escalated B1 to one of ECM_TABLE's own standard values (already a
   // well-spaced set spanning the practical range) instead of a continuous
   // "priorB1 * 10". A continuous value derived from each entry's own arbitrary
@@ -13716,8 +14153,11 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // option between "affordable" and "days". An ECM recommendation is a curve
   // COUNT, which is adjustable, so the same argument does not apply to it.
   //
-  // 12 hours: a run started in the evening is done by morning. Past that it cannot
-  // be checkpointed, loses everything to a reboot, and fits no budget anyone sets.
+  // 12 hours: a run started in the evening is done by morning. Past that it fits no
+  // budget anyone sets, and what a reboot costs grows with it: a Linux worker keeps a
+  // P-1 run's stage 1 once that is DONE (pm1ShellLines) — not a stage 1 under way to
+  // a B1 of 50 million or less, not a stage 2, nothing of a P+1 run, and nothing on
+  // Windows.
   const PM1_MAX_RUN_SEC = 12 * 3600;
 
   // Largest standard B1 above the prior whose run fits the ceiling.
@@ -13755,8 +14195,9 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // the way ECM's curves can — so it must fit PM1_MAX_RUN_SEC. Two cases, two rules:
   //
   //   · A LATER run (raising an existing P±1's B1) that does not fit is DROPPED, not
-  //     squeezed. The next step is 5x the last; a bound wedged in just under the
-  //     ceiling buys a sliver more probability for nearly the cost of another run.
+  //     squeezed. The next step is 5x the last for P+1, one level for P-1 (oneLevelB1);
+  //     a bound wedged in just under the ceiling buys a sliver more probability for
+  //     nearly the cost of another run.
   //     (Deliberate, and tested as "dropped, NOT substituted".)
   //   · A FIRST run steps DOWN the ladder to the largest standard B1 that fits. There
   //     is no earlier run to barely improve on, and dropping it meant P±1 was never
@@ -13772,6 +14213,23 @@ function recommendNextRun(digits, attempts, provenDigits) {
     if (priorB1 || fits(usual)) return usual;     // a later run too long: the cost check drops it
     const smaller = pm1Ladder.filter(b => b < usual && fits(b));
     return smaller.length ? smaller[smaller.length - 1] : null;
+  };
+  // A LATER P-1 run goes one level up: the smallest standard bound at least twice the
+  // real one (for a run made at a standard bound, the next one). That is GMP-ECM's own
+  // cadence — its README has P-1 run once at each level, at 10× that level's ECM B1,
+  // and names -resume as the way to extend an earlier P-1 stage 1 — and since 13 Dec
+  // 2026 it replaces the 5× step for P-1 (P+1 keeps it: nothing of it is continued).
+  // Compared on the 4,795 live entries with a P-1 run, by the page's own odds and cost,
+  // as expected P-1 finds at equal P-1 CPU (30 h to 10,000 h), one level against 5×:
+  //   · a step that continues from a kept stage 1:            +2% to +49%
+  //   · one full step, then continued ones (each entry, once): −1% to +38%
+  //   · full runs only (a Windows batch, a contributor):       −4% to +38%
+  // — the gains largest while P-1 has had little CPU, and holding with a stage 2 twice
+  // as costly as modelled. The 5× rule was a measurement on one entry, made when every
+  // step redid stage 1; one level is the professionals' recommendation.
+  const oneLevelB1 = (realPriorB1) => {
+    const above = pm1Ladder.filter(b => b >= 2 * realPriorB1);
+    return above.length ? above[0] : null;
   };
   // When the B1 was held down, the plan says so — otherwise a small B1 looks arbitrary.
   const heldNote = (priorB1, newB1) => {
@@ -13820,16 +14278,21 @@ function recommendNextRun(digits, attempts, provenDigits) {
     // The no-prior default of a flat 1e7 gets the same ceiling — it was the worst
     // case of all, being both unbounded and applied to entries with no P±1 history,
     // which at these sizes is most of them.
-    const newB1 = nextStandardB1(priorP1 ? priorP1.b1 : 0, 'P-1');
+    const newB1 = priorP1 ? oneLevelB1(p1RealPrior) : nextStandardB1(0, 'P-1');
     const p1res = newB1 ? pmGain('P-1', newB1, pm1DefaultB2(newB1), priorP1, priorPp1)
                         : { gain: 0, bestD: 0 };
     const { gain, bestD } = p1res;
-    const p1cost = newB1 ? estimateCpuSeconds('P-1', newB1, null, 1, digits) : Infinity;
+    // Priced as the run it will be: continued from the stage 1 the last one left.
+    const from = (newB1 && p1ResumeFrom > 0 && p1ResumeFrom < newB1) ? p1ResumeFrom : 0;
+    const p1cost = newB1 ? estimateCpuSeconds('P-1', newB1, null, 1, digits, from) : Infinity;
     if (newB1 && gain > 0.0005 && p1cost <= PM1_MAX_RUN_SEC) {
       candidates.push({
         method: 'P-1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, targetDigits: bestD,
         gain: gain.toFixed(2), gainPct: gain, cpuTime: p1cost,
-        reason: pm1Reason('P-1', priorP1, newB1, p1res) + heldNote(priorP1 && priorP1.b1, newB1),
+        ...(from ? { resumeFrom: from } : {}),
+        reason: pm1Reason('P-1', priorP1, newB1, p1res)
+          + (priorP1 ? ' One level up, as GMP-ECM advises for P-1.' : heldNote(0, newB1))
+          + (from ? ' Stage 1 continues from the ' + fmtB1(from) + ' already done and kept, so only the rest is paid.' : ''),
       });
     }
   }
