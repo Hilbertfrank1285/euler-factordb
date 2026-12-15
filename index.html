@@ -5428,7 +5428,7 @@ function buildSyncPayload() {
     // Persisted cofactor-digit cache — small (n → {digits, factors-fingerprint}),
     // purely derived from fdbCache's own factors, but pushed so every device gets
     // instant tile/next-run rendering without redoing BigInt division.
-    cofactorDigits: loadCofDigitsCache(),
+    cofactorDigits: Object.fromEntries(Object.entries(loadCofDigitsCache()).filter(([, v]) => cofDigCurrent(v))),
     // Timing-calibration samples — pooling across devices gives a more stable
     // median. Small and bounded (capped at CALIB_MAX_SAMPLES, deduped on merge).
     calib: mergedCalibSamples(loadCalib().s, []),          // in the one order every browser writes
@@ -5730,8 +5730,12 @@ function mergeSyncPayload(remote) {
   // (value, factors) and carries its own factors-fingerprint, which getCofactorDigits
   // checks before trusting it — so a stale entry from either side is harmless (it's
   // just ignored and recomputed), and there's no real "conflict" to resolve here.
+  // One exception: a size cached by an older page (cofDigCurrent) does not replace
+  // a current one, or the two would replace each other until the next push.
   if (remote.cofactorDigits && Object.keys(remote.cofactorDigits).length) {
-    const merged = { ...loadCofDigitsCache(), ...remote.cofactorDigits };
+    const local = loadCofDigitsCache(), merged = { ...local };
+    for (const [n, v] of Object.entries(remote.cofactorDigits))
+      if (!(cofDigCurrent(local[n]) && !cofDigCurrent(v))) merged[n] = v;
     _cofDigCache = merged;
     kvSet(COFDIG_KEY, JSON.stringify(merged));
   }
@@ -14557,21 +14561,6 @@ function getCofactor(e) {
   return { big: vBig, str, digits: str.length };
 }
 
-// Fast, EXACT-for-ranking-purposes cofactor digit count. Avoids the expensive
-// decimal toString() (the dominant cost for huge BigInts — far more than the
-// division itself) by measuring the cofactor's BIT length instead (near-free: no
-// base-10 conversion) and converting to a decimal digit count via log10(2).
-//
-// This estimate is PROVABLY bounded: for any positive integer n,
-//   bits(n)·log10(2) = log10(n) + δ,  where δ ∈ (0, log10(2)] ≈ (0, 0.301]
-// so floor(bits·log10(2)) + 1 is ALWAYS EITHER the true digit count OR exactly one
-// higher — never lower, never off by more than 1. (Verified over ~27,000 adversarial
-// trials at exact power-of-10 boundaries: error ∈ {0, +1} with no exceptions.)
-// recommendNextRun's only decision points are the ECM table's digit levels — being
-// off by 1 elsewhere never changes anything (levels are 10 digits apart, since
-// maxUseful = floor(digits/2)), so exact confirmation is only ever needed when the
-// fast estimate lands within a couple digits of one of those breakpoints.
-const _COFDIG_BOUNDARIES = [30,40,50,60,70,80,90,100,110,120,130];
 // Compact 32-bit FNV-1a hash of a string, encoded as a short base-36 string.
 // Used anywhere a value only ever needs EQUALITY/set-membership checks, never
 // its own content back out — e.g. detecting "did this entry's factors change"
@@ -14594,19 +14583,16 @@ function _hashStr(s) {
 // thousands of factored entries, each with several potentially-large factors,
 // that adds up to a real fraction of localStorage's quota for something that
 // only ever needs to answer a yes/no "did this change" question.
+//
+// '.2' marks a size from the exact rule (bigDigits, quotientDigitsFrom; 15 Dec 2026).
+// A size cached by an older page has a key without it, so it is never believed again
+// but recomputed — and a sync does not take one in place of a current one, nor sends
+// one up (cofDigCurrent).
 function _factorsFingerprint(factors) {
-  return _hashStr(factors.join(','));
+  return _hashStr(factors.join(',')) + '.2';
 }
-function _nearCofDigBoundary(est) {
-  // The +1 uncertainty only ever changes recommendNextRun's OUTCOME when the
-  // estimate lands exactly on one of these values (proven: floor(d/2) only crosses
-  // an ECM-table breakpoint there). A ±3 margin is generous insurance beyond that —
-  // cheap, and enough to also keep DISPLAYED digit counts exact right around a
-  // breakpoint — while still skipping exact computation for the overwhelming
-  // majority of entries whose cofactor isn't anywhere near one (breakpoints are 10
-  // digits apart, so ±3 zones don't merge into one continuous always-exact range).
-  for (const b of _COFDIG_BOUNDARIES) if (Math.abs(est - b) <= 3) return true;
-  return false;
+function cofDigCurrent(v) {
+  return Array.isArray(v) && typeof v[1] === 'string' && v[1].endsWith('.2');
 }
 // PURE: the digits of v / p — p a product of factors dividing v exactly — from the
 // logarithms read off the decimal strings, with no BigInt of v (11 ms at 137,000
@@ -14684,14 +14670,12 @@ function getCofactorDigits(e) {
     saveCofDigitsCacheQuiet();
     return d0;
   }
-  // Bit length via HEX, not binary: the string is a quarter the size. For a
-  // 60,000-digit cofactor toString(2) builds ~200,000 characters just to count
-  // them. The first hex digit carries 1-4 bits, the rest exactly 4 each.
-  // Measured identical on a 60,000-digit value, and 3.9x faster.
-  const hex  = cof.toString(16);
-  const bits = (hex.length - 1) * 4 + (Math.floor(Math.log2(parseInt(hex[0], 16))) + 1);
-  const est  = Math.floor(bits * Math.log10(2)) + 1;
-  const d = _nearCofDigBoundary(est) ? cof.toString().length : est;
+  // Exact (bigDigits, as Check data counts). This used to stop at a bit-length estimate
+  // — the digit count or one more — except near the ECM table's levels, and the
+  // estimate was cached and synced; a cached size is recomputed only when the factors
+  // change, so on 15 Dec 2026 1,804 of the 16,757 unfinished entries carried a size one
+  // digit too large (E(188): 311 for 310). See _factorsFingerprint for how they go.
+  const d = bigDigits(cof);
   e._cofDigKey = key; e._cofDig = d;
   persisted[e.n] = [d, key];
   saveCofDigitsCacheQuiet();
