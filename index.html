@@ -1927,19 +1927,22 @@ let _ecmCache = null; // in-memory cache, invalidated on write
 // normalizeEcmAttempts (sigmas/curves>1 ⇒ ECM, plus dedup). Flag bumped to v2 so it
 // re-runs once for users who already ran the earlier v1 pass before this fix.
 function migrateMislabeledEcm() {
-  if (localStorage.getItem('eulerFDB_ecmMethodFix_v2')) return;
+  // v3: once more, for the P±1 runs an older log reader stored as ECM (isMisreadLogEcm).
+  if (localStorage.getItem('eulerFDB_ecmMethodFix_v3')) return;
   const data = loadECM();
-  let fixed = 0;
+  let fixed = 0, misread = 0;
   for (const [n, attempts] of Object.entries(data)) {
     if (!Array.isArray(attempts)) continue;
+    misread += attempts.filter(isMisreadLogEcm).length;
     const norm = normalizeEcmAttempts(attempts);
     if (JSON.stringify(norm) !== JSON.stringify(attempts)) { data[n] = norm; fixed++; }
   }
   // Saved only when something changed: an unconditional save marked the store dirty
   // and queued a push on every device's first run — and, after a failed hydration,
   // wrote an empty store over the real one.
-  if (fixed > 0) { saveECM(data); addLog('Normalised the runs of ' + fixed + ' entr' + (fixed === 1 ? 'y' : 'ies'), 'ok'); }
-  localStorage.setItem('eulerFDB_ecmMethodFix_v2', '1');
+  const why = misread ? ' — removed ' + misread + ' P±1 run' + (misread === 1 ? '' : 's') + ' an older log reader had stored as ECM (no sigma)' : '';
+  if (fixed > 0) { saveECM(data); addLog('Normalised the runs of ' + fixed + ' entr' + (fixed === 1 ? 'y' : 'ies') + why, 'ok'); }
+  localStorage.setItem('eulerFDB_ecmMethodFix_v3', '1');
 }
 
 // One-time cleanup: remove redundant composite factors (a composite equal to the
@@ -4180,14 +4183,17 @@ function ecmProbabilityWithI(d, b1_0, curves, I_val) {
   // Sum effective-curve contribution across the varying B1 schedule.
   // Sample to keep it fast for large curve counts, then scale.
   const sampleN = Math.min(curves, 500);
-  let effSum = 0;
+  // Each curve misses with its own chance; the run misses only if all of them do
+  // (see ecmMissAll). Summed as logarithms over the sample, then scaled up.
+  let logMiss = 0;
   for (let i = 0; i < sampleN; i++) {
     const idx  = Math.floor(i * curves / sampleN);
     const b1_i = b1_0 * Math.exp(idx / I_val);
-    effSum += ecmB1Efficiency(d, b1_i);
+    const q = Math.min(1, ecmB1Efficiency(d, b1_i) / Copt);
+    if (q >= 1) return 1;
+    logMiss += Math.log1p(-q);
   }
-  const effectiveCurves = effSum * curves / sampleN;
-  return 1 - Math.exp(-effectiveCurves / Copt);
+  return 1 - Math.exp(logMiss * curves / sampleN);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4198,7 +4204,7 @@ function ecmProbabilityWithI(d, b1_0, curves, I_val) {
 // formula was off by 4-7 orders of magnitude.
 //
 //   "Expected curves" C_opt(d) = curves at which one factor is expected on average.
-//   Success after k curves ≈ 1 - exp(-k / C_opt(d))   (Poisson model; 63% at k=C_opt)
+//   Success after k curves = 1 - (1 - 1/C_opt(d))^k   (see ecmMissAll; 63% at k=C_opt)
 // ─────────────────────────────────────────────────────────────────────────────
 const ECM_TABLE = [
   // NOTE: this table intentionally starts at 20d. An earlier version added a 15d
@@ -4575,10 +4581,9 @@ function ecmCurveProbBelowTable(d, B1) {
 
 // Probability of finding a d-digit factor with `curves` curves.
 // If b1 is supplied and differs from optimal, scale effective curves down.
-// 1 - exp(-curves x p) is GMP-ECM's own convention ("after the expected number of curves
-// the chance that the factor was missed is exp(-1)"). It is the many-curves form: for ONE
-// curve against a small factor it is a little under p itself (p = 0.13 gives 0.122) —
-// where one curve's chance is wanted, that is ecmCurveProb.
+// p is one curve's chance (GMP-ECM's formula, ecmCurveProb); n curves miss with chance
+// (1 − p)^n (ecmMissAll). The 1 − exp(−n·p) this used before is the many-curves form, and
+// it understated short runs badly: one curve could never show more than 63%.
 function ecmProbability(digits, curves, b1) {
   // An unknown target size is NOT full coverage.
   //
@@ -4593,13 +4598,35 @@ function ecmProbability(digits, curves, b1) {
   // itself.
   if (!(digits > 0)) return 0;
   const p = b1 ? ecmCurveProb(digits, b1) : 1 / ecmOptimalCurves(digits);
-  return 1 - Math.exp(-curves * p);
+  return 1 - ecmMissAll(p, curves);
+}
+
+// The chance that n curves ALL miss a factor that each finds with chance q: (1 − q)^n.
+// Curves are independent trials, so this is exact. 1 − exp(−n·q) is only its many-curves
+// form, and with few curves of high odds it was far off: one curve at B1 = 10M finds a
+// 10-digit factor 96.75% of the time (GMP-ECM's per-curve figure), and showed as 62%.
+// Over a long run of curves the two agree (74 curves at 1/74 each: 63.5% against 63.2%).
+function ecmMissAll(q, n) {
+  if (!(n > 0) || !(q > 0)) return 1;
+  if (q >= 1) return 0;
+  return Math.exp(n * Math.log1p(-q));
+}
+
+// The inverse: how many curves, each with chance q, reach a combined chance P.
+// Not rounded; Infinity where no count reaches P.
+function ecmCurvesForOdds(P, q) {
+  if (!(P > 0)) return 0;
+  if (!(q > 0)) return Infinity;
+  if (q >= 1) return 1;
+  if (P >= 1) return Infinity;
+  return Math.log1p(-P) / Math.log1p(-q);
 }
 
 // Expected curves to reach a given probability (at optimal B1).
 function curvesForProb(digits, prob) {
   const Copt = ecmOptimalCurves(digits);
-  return Math.ceil(-Copt * Math.log(1 - prob));
+  // (The 1e-9: a chance worked out from n curves must give back n, not n + 1.)
+  return Math.ceil(ecmCurvesForOdds(prob, 1 / Copt) - 1e-9);
 }
 
 // Format large numbers nicely
@@ -5101,8 +5128,19 @@ function countedOnly(curves, sigmaCount) {
   return Math.max(0, (parseInt(curves) || 0) - (sigmaCount || 0));
 }
 
+// A run from a log stored as ECM with no sigma at all. Every ECM curve prints its sigma,
+// so this is a P±1 run an older log reader took for ECM — 22 rows in the data (Dec 2026),
+// 18 of them the very P+1 run stored beside them at the same B1 and B2, as on E(196).
+// Counted as an ECM curve, it gave credit for work that was never done. Not relabelled:
+// a log line cannot tell P-1 from P+1 (see parseEcmLogBlocks), so it is dropped, as
+// today's reader drops a run whose method it cannot tell.
+function isMisreadLogEcm(a) {
+  return !!a && a.method === 'ECM' && a.source === 'log' && Array.isArray(a.sigmas) && a.sigmas.length === 0
+      && (parseInt(a.curves) || 0) <= 1;
+}
+
 // Enforce the ECM/P±1 invariant on a list of attempts: any attempt with sigmas (or
-// curves > 1) is ECM. Returns a corrected, deduped list. Used on every pull/merge so
+// curves > 1) is ECM, and a log's "ECM" run without a sigma is no run (isMisreadLogEcm). Returns a corrected, deduped list. Used on every pull/merge so
 // bad data coming back from GitHub is repaired, not re-imported.
 function normalizeEcmAttempts(attempts) {
   if (!Array.isArray(attempts)) return [];
@@ -5114,6 +5152,7 @@ function normalizeEcmAttempts(attempts) {
   // two same-method/B1 rows always read as "GitHub lacks runs" and queued a push.
   for (const a0 of attempts) {
     if (!a0 || typeof a0 !== 'object') continue;
+    if (isMisreadLogEcm(a0)) continue;
     const a = Object.assign({}, a0);
     // Compact any raw (un-hashed) sigma HERE, at the one place every ECM attempt
     // list passes through — imports, merges, and GitHub pulls all call this. This
@@ -5882,10 +5921,12 @@ function repoKeyNow() {
   const s = loadGHSettings();
   return (s.user || 'hilbertfrank1285') + '/' + (s.repo || 'euler-factordb') + '@' + (s.branch || 'main');
 }
+// A run a log reader got wrong (isMisreadLogEcm) is left out: this browser drops it, so
+// the push guard would count it as lost — and the compact copy has no sigmas to tell it by.
 function compactEcm(ecm) {
   const out = {};
   for (const [n, runs] of Object.entries(ecm || {})) {
-    const r = (runs || []).map(a => ({ method: a.method, b1: a.b1, curves: a.curves }));
+    const r = (runs || []).filter(a => !isMisreadLogEcm(a)).map(a => ({ method: a.method, b1: a.b1, curves: a.curves }));
     if (r.length) out[n] = r;
   }
   return out;
@@ -5899,6 +5940,7 @@ function setSyncBase(part) {
   const cur = (_syncBase && _syncBase.repoKey === key) ? _syncBase : (loadSyncBase() || {});
   const next = Object.assign({}, cur, part, { repoKey: key });
   if (part && 'ecm' in part) next.ecm = compactEcm(part.ecm);
+  next.form = 2;   // see loadSyncBase
   _syncBase = next;
   try { kvSet(SYNC_BASE_KEY, JSON.stringify(next)); } catch (e) { logSwallowed('syncBase/save', e); }
 }
@@ -5909,8 +5951,12 @@ function ensureSyncBase() {
   if (!_syncBase) _syncBase = loadSyncBase();
   return _syncBase;
 }
+// Form 2 (15 Dec 2026): the compact copy leaves out misread runs (compactEcm). A base
+// stored before holds them, and without their sigmas they cannot be picked out — so it
+// is not used: the next pull downloads every file once, as on a first visit, and records
+// a base of the new form. Kept, it made the guard stop every push over 22 "lost" runs.
 function loadSyncBase() {
-  try { const b = JSON.parse(kvGet(SYNC_BASE_KEY) || 'null'); return b && b.repoKey === repoKeyNow() ? b : null; }
+  try { const b = JSON.parse(kvGet(SYNC_BASE_KEY) || 'null'); return b && b.repoKey === repoKeyNow() && b.form === 2 ? b : null; }
   catch (e) { return null; }
 }
 // A download is skipped only if this browser actually HOLDS the merged data — never
@@ -14067,7 +14113,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
       const b1       = optimalB1(d);
       const Copt     = ecmOptimalCurves(d);
       // effective curves already done at this level (invert the probability model)
-      const haveEff  = Math.round(-Math.log(1 - Math.min(pBefore, 0.99)) * Copt);
+      const haveEff  = Math.round(ecmCurvesForOdds(Math.min(pBefore, 0.99), 1 / Copt));
       const targetCv = Math.round(Copt);            // ~63% completion
       const remaining = targetCv - haveEff;
       // Batch up to at least 50 curves ONLY when there's a genuinely tiny leftover
@@ -14143,7 +14189,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
                                  run.method === 'P+1' && outranks(run, st.pp) ? run : st.pp);
     for (let i = 0; i < levels.length; i++) {
       const E = st.ecm[i];
-      const add = q ? (1 - P[i]) * (1 - E) * (1 - Math.exp(-run.curves * q[i]))
+      const add = q ? (1 - P[i]) * (1 - E) * (1 - ecmMissAll(q[i], run.curves))
                     : (1 - E) * Math.max(0, Pn[i] - P[i]);
       const contrib = W[i] * add;
       g += contrib;
@@ -14151,12 +14197,12 @@ function recommendNextRun(digits, attempts, provenDigits) {
     }
     return { gain: g * 100, bestD, bestEcmCov, bestShare: g > 0 ? bestContrib / g : 0 };
   };
-  // The state once `run` is made. ECM's curves are independent trials (ecmProbability's
-  // 1 − exp(−curves·p)), so they multiply what is left uncovered.
+  // The state once `run` is made. ECM's curves are independent trials (ecmMissAll's
+  // (1 − p)^curves), so they multiply what is left uncovered.
   const applyRun = (st, run) => {
     if (run.method === 'ECM') {
       const q = curveOdds(run.b1);
-      return { ecm: st.ecm.map((E, i) => 1 - (1 - E) * Math.exp(-run.curves * q[i])), pm: st.pm, pp: st.pp, P: st.P };
+      return { ecm: st.ecm.map((E, i) => 1 - (1 - E) * ecmMissAll(q[i], run.curves)), pm: st.pm, pp: st.pp, P: st.P };
     }
     return {
       ecm: st.ecm,
@@ -16330,13 +16376,25 @@ async function _fixIntegrityIssues(scan) {
 async function runIntegrityFix() {
   showAllEntriesFor('the data fix');
   let scan;
-  setStatus('Re-scanning before fixing…', '');
+  setStatus('Checking whether the data changed since the report…', '');
   // The report loaded the values; a minute after it was shown they are trimmed, and
   // a re-scan without them found nothing — "Nothing to fix" with the issues listed.
   try {
     if (valuesMissing(null)) await needValues(null, 'the fix');
     cancelRequested = false;
-    scan = await runDataIntegrityCheck((i, total) => setStatus('Re-scanning before fixing… ' + i.toLocaleString() + '/' + total.toLocaleString(), ''));
+    // The report's scan, if nothing it read has changed since (integrityInputsKey);
+    // otherwise a new one — the fix must work from the data as it is now.
+    const last = _lastIntegrityScan;
+    _lastIntegrityScan = null;                 // used once: the fix changes the data
+    if (last && last.key === integrityInputsKey()) scan = last.scan;
+    else {
+      const clock = probeIntegrityCost(allEntries), t0 = Date.now();
+      scan = await runDataIntegrityCheck((i, total) => {
+        const el = Date.now() - t0;
+        setStatus('Re-scanning before fixing — the data changed since the report… ' + i.toLocaleString() + '/' + total.toLocaleString()
+          + (clock && el > 2000 && i > 0 ? ' — about ' + fmtTimeLeft(clock.leftMs(i, el)) + ' left' : ''), '');
+      });
+    }
   }
   catch(err) { setStatus('', ''); alert('Could not re-scan: ' + err.message); return; }
   // Fixing from a scan that did not finish would repair part of the data and report it as all.
@@ -16984,6 +17042,130 @@ function computeCostToFinish(entry, digits, attempts) {
   return rows;
 }
 
+// ── Check data: the time left, and whether a scan still holds (15 Dec 2026) ─────
+//
+// The time left was elapsed ÷ entries done × entries left. But the scan goes by n, so
+// by size, and an entry costs more the larger it is: turning E(n) into a BigInt and
+// dividing it grows as about digits^1.5 in Chrome and digits^2 in Firefox (measured:
+// 7 and 50 ms at 140,000 digits, 0.26 and 0.73 ms at 16,000). The first thousands go by
+// in no time, so five seconds in it said "about 19 s left" of a scan of four minutes.
+//
+// PURE. `sizes`: each entry's digits, in scan order (0 for one the scan passes over);
+// `big` and `quarter`: [digits, ms] for one entry's work, timed in this browser on the
+// largest and on one about a quarter its size (probeIntegrityCost). They give the main
+// part of an entry's time as k·digits^p. A whole entry also divides by each factor,
+// which grows with its digits alone, and has bookkeeping of its own; so every progress
+// report fits the time so far as a·(probe's part) + b·(digits) + c·(entries), by least
+// squares over all reports, and the time left is the same sum over the entries left.
+// "Entries" counts those with factors (size above 0): one without is passed over in no
+// time, and counting it made a browser scan whose last 950 entries had none say 100 s
+// left with 3 s to go.
+// Tried on E(n)'s sizes to
+// 35,000 against costs the probe does not see — another growth, 3–8 divisions, ±30% noise
+// — it was within 14% from a tenth of the way, and within 10% five seconds in.
+function makeIntegrityClock(sizes, big, quarter) {
+  let p = (quarter && quarter[0] > 0 && quarter[0] < big[0] && quarter[1] > 0)
+    ? Math.log(big[1] / quarter[1]) / Math.log(big[0] / quarter[0]) : 2;
+  if (!(p >= 1 && p <= 2.5)) p = Math.min(2.5, Math.max(1, p || 2));
+  const k = big[1] / Math.pow(big[0], p);
+  const N = sizes.length, P = new Float64Array(N + 1), D = new Float64Array(N + 1), Z = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) {
+    P[i + 1] = P[i] + (sizes[i] > 0 ? k * Math.pow(sizes[i], p) : 0);
+    D[i + 1] = D[i] + (sizes[i] > 0 ? sizes[i] / 1000 : 0);
+    Z[i + 1] = Z[i] + (sizes[i] > 0 ? 1 : 0);      // entries with factors to check
+  }
+  const S = [0, 1, 2].map(() => [0, 0, 0, 0]);     // the normal equations, [X'X | X'y]
+  const solve = (use) => {                        // least squares on the parts in `use`
+    const m = use.length, A = use.map(r => use.map(c => S[r][c]).concat([S[r][3]]));
+    for (let c = 0; c < m; c++) {
+      let piv = c;
+      for (let r = c + 1; r < m; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+      [A[c], A[piv]] = [A[piv], A[c]];
+      if (!(Math.abs(A[c][c]) > 1e-12 * Math.abs(S[use[c]][use[c]]))) return null;
+      for (let r = 0; r < m; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let j = c; j <= m; j++) A[r][j] -= f * A[c][j]; }
+    }
+    return use.map((_, c) => A[c][m] / A[c][c]);
+  };
+  return {
+    p, k, totalMs: P[N],
+    // ms left, entry i being next, elapsedMs after the scan began
+    leftMs(i, elapsedMs) {
+      const x = [P[i], D[i], Z[i]];
+      if (i > 0) for (let r = 0; r < 3; r++) { for (let c = 0; c < 3; c++) S[r][c] += x[r] * x[c]; S[r][3] += x[r] * elapsedMs; }
+      const left = (c) => c[0] * (P[N] - P[i]) + c[1] * (D[N] - D[i]) + c[2] * (Z[N] - Z[i]);
+      let coef = [1, 0, Z[i] > 0 ? Math.max(0, (elapsedMs - P[i]) / Z[i]) : 0];
+      // The full fit, unless the main part comes out at or below zero, or the others pull
+      // the time left under half of what the main part alone says: then fewer parts. (A
+      // part may fit below zero and be right — bookkeeping that fades as the scan goes;
+      // dropping every such part made those estimates worse.)
+      // Nor under half of the lower of two plain projections: the time so far scaled by the
+      // entries with factors left, or by the size cost left. Each errs one way or the
+      // other; neither by the factor of twenty a fit to a few noisy points gave in a
+      // browser: "about 1 s left" with 17 s to go, the very complaint this clock answers.
+      const floor = Z[i] > 0 && P[i] > 0
+        ? 0.5 * Math.min(elapsedMs / Z[i] * (Z[N] - Z[i]), elapsedMs / P[i] * (P[N] - P[i])) : 0;
+      if (i > 0) for (const use of [[0, 1, 2], [0, 2], [0, 1], [0]]) {
+        const sol = solve(use);
+        if (!sol || !(sol[0] > 0)) continue;
+        const c = [0, 0, 0]; use.forEach((u, j) => { c[u] = sol[j]; });
+        if (left(c) >= 0.5 * c[0] * (P[N] - P[i]) && left(c) >= floor) { coef = c; break; }
+      }
+      coef[0] = Math.min(4, Math.max(0.25, coef[0]));
+      return Math.max(0, floor, left(coef));
+    },
+  };
+}
+// One entry's work, as Check data does it — the value read into a BigInt and divided —
+// timed in this browser on the largest value and on one about a quarter its size.
+// Repeated to 15 ms each: Firefox's clock moves in whole milliseconds.
+function probeIntegrityCost(entries) {
+  const sizes = entries.map(e => (e && e.val && Array.isArray(e.factors) && e.factors.length) ? e.val.length : 0);
+  let bi = -1, qi = -1;
+  for (let i = 0; i < sizes.length; i++) if (sizes[i] && (bi < 0 || sizes[i] > sizes[bi])) bi = i;
+  if (bi < 0) return null;
+  for (let i = 0; i < sizes.length; i++)
+    if (sizes[i] && sizes[i] < sizes[bi] && (qi < 0 || Math.abs(sizes[i] - sizes[bi] / 4) < Math.abs(sizes[qi] - sizes[bi] / 4))) qi = i;
+  const time = (str) => {
+    let reps = 0; const t0 = performance.now();
+    do { if (BigInt(str) % 1000003n === 0n) reps += 0; reps++; } while (performance.now() - t0 < 15);
+    return (performance.now() - t0) / reps;
+  };
+  try {
+    return makeIntegrityClock(sizes, [sizes[bi], time(entries[bi].val)], qi >= 0 ? [sizes[qi], time(entries[qi].val)] : null);
+  } catch (err) { logSwallowed('integrity/probe', err); return null; }
+}
+function fmtTimeLeft(ms) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  return s < 120 ? s + ' s' : Math.round(s / 60) + ' min';
+}
+// Everything Check data reads but the values, which never change: each entry's factors
+// and status, whether its value was loaded, its FactorDB record, and the entries
+// acknowledged complete. Two 32-bit hashes of it, streamed. Equal at the start and the
+// end of the report's scan, and again at Fix: a re-scan would find what the report
+// found, so Fix uses that instead of scanning again (and fixIntegrityIssues still checks
+// every change against E(n) before it writes it).
+function integrityInputsKey() {
+  let h1 = 0x811c9dc5, h2 = 0x9747b28c;
+  const mix = (str) => {
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ c, 0x5bd1e995) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 10, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ 10, 0x5bd1e995) >>> 0;
+  };
+  for (const e of allEntries) {
+    if (!e) { mix('-'); continue; }
+    mix(e.n + '|' + e.status + '|' + (e.val ? 1 : 0) + '|' + (Array.isArray(e.factors) ? e.factors.join(',') : ''));
+    const rec = fdbCache[fdbKeyOf(e.n)];
+    mix(rec ? JSON.stringify(rec) : '-');
+  }
+  mix(Object.keys(loadVerifiedComplete()).filter(n => isVerifiedComplete(Number(n))).sort().join(','));
+  return allEntries.length + ':' + h1.toString(36) + ':' + h2.toString(36);
+}
+// The last report's scan, kept for Fix while integrityInputsKey says it still holds.
+let _lastIntegrityScan = null;
+
 // Holds the values while it runs (see holdingValues).
 async function showDataIntegrityReport(...args) { return holdingValues(_showDataIntegrityReport, args); }
 async function _showDataIntegrityReport() {
@@ -16996,17 +17178,21 @@ async function _showDataIntegrityReport() {
   polling = true; cancelRequested = false;
   const cancelBtn = document.getElementById('cancelBtn');
   if (cancelBtn) { cancelBtn.style.display = 'flex'; cancelBtn.disabled = false; }
+  _lastIntegrityScan = null;
+  const keyBefore = integrityInputsKey();
+  const clock = probeIntegrityCost(allEntries);
   const t0 = Date.now();
   try {
     res = await runDataIntegrityCheck((i, total) => {
       const el = Date.now() - t0;
-      // Later entries are larger and slower: the time left is a floor, so only "about".
       setStatus('Scanning data integrity… ' + i.toLocaleString() + '/' + total.toLocaleString()
-        + (el > 5000 && i > 0 ? ' — about ' + Math.max(1, Math.round((el / i) * (total - i) * 1.6 / 1000)) + ' s left' : ''), '');
+        + (clock && el > 2000 && i > 0 ? ' — about ' + fmtTimeLeft(clock.leftMs(i, el)) + ' left' : ''), '');
     });
   }
   catch(err) { setStatus('', ''); alert('Integrity scan failed: ' + err.message); return; }
   finally { polling = false; cancelRequested = false; if (cancelBtn) cancelBtn.style.display = 'none'; }
+  // Kept for Fix only if nothing it read changed while it ran.
+  if (!res.timedOut && integrityInputsKey() === keyBefore) _lastIntegrityScan = { key: keyBefore, scan: res };
   setStatus('', '');
   const { issues, checked, skippedPrimality, timedOut, remainderUnverified, acknowledged } = res;
   // Said first and in both outcomes: a report on part of the data must not read as one on all of it.
