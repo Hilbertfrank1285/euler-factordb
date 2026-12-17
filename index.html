@@ -317,6 +317,27 @@
   .modal-close:hover { border-color: var(--red); color: var(--red); }
   .modal-body { padding: 20px 24px 24px; }
   .modal-section { margin-bottom: 20px; }
+  .export-form-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 99998; display: flex; align-items: center; justify-content: center; }
+  .export-form { background: var(--surface); border: 1px solid var(--border2); padding: 16px 22px; width: min(660px, 94vw); max-height: 94vh; overflow-y: auto; font-size: 13px; color: var(--text); }
+  .ef-title { font-size: 15px; font-weight: 600; color: var(--accent); margin-bottom: 10px; }
+  .ef-row { display: block; margin-bottom: 9px; }
+  .ef-label { display: block; margin-bottom: 3px; }
+  .ef-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; }
+  .ef-inline .ef-label { display: inline; margin: 0; min-width: 100px; }
+  .ef-inline .ef-help { flex-basis: 100%; padding-left: 114px; }
+  .export-form input:not([type=radio]) { width: 100%; box-sizing: border-box; padding: 5px 8px; background: var(--bg); border: 1px solid var(--border2); color: var(--text); font: inherit; }
+  .export-form input:focus { outline: 1px solid var(--accent); }
+  .ef-choices { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+  .ef-choices label { cursor: pointer; }
+  .ef-login { display: flex; flex: 1; min-width: 220px; align-items: center; gap: 8px; color: var(--text-dim); }
+  .ef-login[hidden] { display: none; }
+  .ef-help { display: block; color: var(--text-dim); font-size: 11.5px; margin-top: 2px; }
+  .ef-error { display: block; color: var(--red); font-size: 12px; margin-top: 2px; }
+  .ef-error:empty { display: none; }
+  .ef-buttons { display: flex; gap: 10px; justify-content: flex-end; align-items: center; margin-top: 12px; }
+  .ef-buttons button { padding: 7px 16px; background: var(--surface2); border: 1px solid var(--border2); color: var(--text); cursor: pointer; }
+  .ef-buttons .ef-go { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .ef-hint { margin-right: auto; color: var(--text-muted); font-size: 11px; }
   .modal-section-label { font-size: 10px; letter-spacing: 1px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 8px; }
   .factors-list { display: flex; flex-wrap: wrap; gap: 6px; }
   .factor-chip { background: var(--bg); border: 1px solid var(--border2); color: var(--purple); padding: 4px 10px; font-size: 12px; display: flex; align-items: center; gap: 6px; text-decoration: none; transition: border-color 0.15s, background 0.15s; cursor: pointer; }
@@ -1509,12 +1530,7 @@ function splitJob(n, budgetMs) {
   };
   return { step, get result() { return result; } };
 }
-function factorizeSmall(n, budgetMs = 800) {
-  const job = splitJob(n, budgetMs);
-  while (job.step()) { /* straight through */ }
-  return job.result;
-}
-// The same split, with the page left free to draw and answer between slices.
+// splitJob run to the end, with the page left free to draw and answer between slices.
 async function factorizeSmallAsync(n, budgetMs = 800) {
   const job = splitJob(n, budgetMs);
   let last = Date.now();
@@ -1725,8 +1741,7 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 }
 
 // Synchronous read from the mirror. Falls back to localStorage when the mirror
-// isn't hydrated yet OR the key genuinely still lives there (small keys, and
-// migrated keys on the very first run before the copy happens).
+// isn't hydrated yet OR the key genuinely lives there (the small keys).
 function kvGet(key) {
   if (!IDB_KEYS.has(key)) {
     try { return localStorage.getItem(key); } catch(e) { logSwallowed('kvGet/localStorage', e); return null; }
@@ -1845,7 +1860,7 @@ async function flushKvNow() {
   return flushKv();
 }
 
-// Hydrate the mirror, migrating anything still in localStorage on first run.
+// Hydrate the mirror: from IndexedDB, or from localStorage where there is no IndexedDB.
 // Must be awaited during init BEFORE anything reads these keys.
 async function initAppStore() {
   // Read BEFORE the values: a write landing in between then shows as "behind" (a
@@ -1872,39 +1887,22 @@ async function initAppStore() {
       } catch(e) { logSwallowed('initAppStore', e); resolve(); }
     });
   }
-  // One-time migration: anything present in localStorage but not yet in IDB gets
-  // copied across. Deliberately does NOT delete the localStorage copy in the same
-  // pass — it's removed only after the IDB write is confirmed flushed, so an
-  // interrupted migration can't lose data.
-  const migrated = [];
-  for (const key of IDB_KEYS) {
-    if (key in _kv || _kvUnread.has(key)) continue;
-    let legacy = null;
-    try { legacy = localStorage.getItem(key); } catch(e) { logSwallowed('initAppStore/legacyRead', e); }
-    if (legacy != null && legacy !== '') { _kv[key] = legacy; _kvDirty.add(key); migrated.push(key); }
+  // No IndexedDB in this browser: flushKvNow keeps the store in localStorage, so it is
+  // read from there. (Where IndexedDB exists the store is read from it alone. The move
+  // of an older localStorage copy into it went on 17 Dec 2026: it had run everywhere.)
+  let fromLocal = 0;
+  if (!db) for (const key of IDB_KEYS) {
+    let v = null;
+    try { v = localStorage.getItem(key); } catch(e) { logSwallowed('initAppStore/localStorage', e); }
+    if (v != null && v !== '') { _kv[key] = v; fromLocal++; }
   }
   _kvReady = true;
   // Anything read before the store opened is forgotten now, and what was worked out
   // from it: the first render runs before this, and must not leave the rest of the
   // session seeing an empty store.
   _ecmCache = null; _cofDigCache = null; _historyCache = null; _provIndex = null; _calibCache = null;
-  try { _yieldCalibCache = null; } catch (e) { logSwallowed('initAppStore/yieldCalib', e); }
-  if (migrated.length) {
-    // The localStorage copy goes ONLY once the IndexedDB write is confirmed. With no
-    // IndexedDB at all the flush writes the same values back to localStorage — and
-    // the copy was then removed anyway, on every load: the whole store survived
-    // only in memory until the next reload.
-    const landed = await flushKvNow();
-    if (landed) {
-      for (const key of migrated) {
-        try { localStorage.removeItem(key); } catch(e) { logSwallowed('initAppStore/cleanup', e); }
-      }
-      // …only then reclaim the localStorage space.
-      invalidateStorageUsage();
-      try { addLog('Moved ' + migrated.length + ' data store(s) from localStorage to IndexedDB — the ~5MB limit no longer applies', 'ok'); } catch(e) { logSwallowed('initAppStore/addLog', e); }
-    } else if (!db) {
-      try { addLog('IndexedDB is not available in this browser — data stays in localStorage (~5MB limit)', 'warn'); } catch(e) { logSwallowed('initAppStore/addLog', e); }
-    }
+  if (fromLocal) {
+    try { addLog('IndexedDB is not available in this browser — data stays in localStorage (~5MB limit)', 'warn'); } catch(e) { logSwallowed('initAppStore/addLog', e); }
   }
   return _kvReady;
 }
@@ -1945,70 +1943,6 @@ function migrateMislabeledEcm() {
   localStorage.setItem('eulerFDB_ecmMethodFix_v3', '1');
 }
 
-// One-time cleanup: remove redundant composite factors (a composite equal to the
-// product of other factors in the same list) from already-persisted fdbCache
-// entries. Historical imports could record an ECM-reported composite AND its
-// split primes side-by-side; besides being untidy, the redundant composite ends
-// up in the FDB submission export and double-counts in the product-based status
-// check. Runs at init after pull; the flag stops it re-running every load, and
-// the same dedupe now also happens at every merge point, so new data stays clean.
-function migrateRedundantComposites() {
-  if (localStorage.getItem('eulerFDB_compositeDedup_v1')) return;
-  let cleaned = 0;
-  for (const [key, rec] of Object.entries(fdbCache)) {
-    if (!rec || !Array.isArray(rec.factors) || rec.factors.length < 2) continue;
-    const deduped = dedupeCompositeFactors(rec.factors);
-    if (deduped.length !== rec.factors.length) {
-      rec.factors = sortFactorsAsc(deduped);
-      if (fdbFactors[key]) fdbFactors[key].factors = rec.factors;
-      cleaned++;
-    }
-  }
-  if (cleaned > 0) {
-    saveFDBCache(fdbCache);
-    addLog('Removed redundant composite factors from ' + cleaned + ' entr' + (cleaned===1?'y':'ies'), 'ok');
-  }
-  localStorage.setItem('eulerFDB_compositeDedup_v1', '1');
-}
-
-// One-time migration: re-hash sigmas that were stored in their original raw
-// decimal form (from before sigma hashing existed) down to the compact form.
-// Critical that this runs on EVERY device, not just wherever the fix was first
-// deployed — the fix itself only hashes sigmas parsed from a NEW log going
-// forward; it does nothing for data that's already sitting in the synced runs
-// (data/ecm-*.json) on GitHub or already loaded locally. Without this migration, "Clear all local
-// data" only empties storage momentarily — the very next automatic pull on
-// reload brings the same full-size raw sigmas straight back down from GitHub,
-// hitting the same quota wall again immediately, which is why clearing alone
-// didn't fix it. A raw (never-hashed) sigma is a long pure-digit string; the
-// hash output is a base36 string at most 7 characters — so "pure digits AND
-// longer than 8 chars" reliably identifies what still needs converting, with a
-// safety margin past the hash's own max length even in the rare case a hash
-// happens to come out all-numeric.
-// One-time repair for entries corrupted by the CF cofactor-as-prime bug.
-// FactorDB returns CF listing only the unfactored composite for numbers it doesn't
-// know; that composite was being stored as a prime factor, so the product of
-// "factors" equalled the value and the entry read as fully factored while nothing
-// was actually known.
-//
-// CARE IS REQUIRED HERE. The naive signature — "a big factor that accounts for the
-// whole value" — also describes a perfectly NORMAL fully-factored entry whose
-// largest factor is a genuine large prime, which is the end state of every
-// successful factorisation. An earlier version of this function used exactly that
-// rule and stripped real primes, demoting correct results to partial. Two guards
-// prevent that now:
-//   1. Never touch an entry FactorDB has resolved (FF/P/PRP) — those factors are
-//      confirmed, and a large factor there is a real prime.
-//   2. Only strip a factor actually shown to be COMPOSITE. Primality is tested
-//      where that is affordable; above that size the FDB status is the deciding
-//      signal, and absent a CF status nothing is touched.
-// This migration runs UNATTENDED AT STARTUP, so its budget must be far tighter
-// than a user-initiated scan's. The original 1000 was picked without measuring:
-// a single 1000-digit prime takes ~2 SECONDS, so a database with a few hundred
-// large prime factors would have frozen the app on load before it drew anything.
-// 120 digits keeps a test near 9ms, and a wall-clock budget bounds the total.
-const REPAIR_PRIMALITY_MAX_DIGITS = 120;
-const REPAIR_BUDGET_MS = 3000;
 // A record saying C — composite, nothing known — while holding factors contradicts
 // itself. An import used to take FactorDB's C as given while keeping your own factors
 // (FactorDB had not heard of them yet), and a push built from such a record left them
@@ -2049,136 +1983,6 @@ function repairCompositeRecords() {
     addLog(did.join('; '), 'ok');
   }
   return { fixed, selfDropped };
-}
-
-function migrateBogusCofactorFactors() {
-  if (localStorage.getItem('eulerFDB_bogusCofactorFix_v2')) return;
-  let fixed = 0;
-  const deadline = Date.now() + REPAIR_BUDGET_MS;
-  let ranOut = false;
-  for (const e of allEntries) {
-    // Startup must not be held hostage to this. If the budget runs out, stop and
-    // leave the flag unset so the remainder is repaired on the next load.
-    if (Date.now() > deadline) { ranOut = true; break; }
-    if (!e || !entryDigits(e) || !Array.isArray(e.factors) || !e.factors.length) continue;
-    const rec = fdbCache[fdbKeyOf(e.n)];
-    const fdbStatus = rec && rec.status;
-    // Guard 1: FactorDB says this is fully factored — its factors are real primes.
-    if (['FF', 'P', 'PRP'].includes(fdbStatus)) continue;
-
-    const suspects = [];
-    for (const f of e.factors) {
-      const base = String(f).split('^')[0];
-      if (!/^\d+$/.test(base) || base.length <= 100) continue;
-      // Guard 2: only strip what is demonstrably composite.
-      if (base.length <= REPAIR_PRIMALITY_MAX_DIGITS) {
-        let composite = false;
-        try { composite = !isProbablePrime(BigInt(base)); }
-        catch(err) { logSwallowed('migrateBogusCofactor/primality', err); continue; }
-        if (!composite) continue;       // genuine large prime — leave it alone
-      } else if (fdbStatus !== 'CF') {
-        continue;                        // too large to test and no CF signal — don't guess
-      }
-      suspects.push(f);
-    }
-    if (!suspects.length) continue;
-
-    // Only act when the suspects really do account for the entire value; otherwise
-    // this isn't the artefact and the factor may be legitimate.
-    let product = 1n;
-    try { for (const f of e.factors) { const [b, x] = String(f).split('^'); product *= BigInt(b) ** BigInt(x || 1); } }
-    catch(err) { logSwallowed('migrateBogusCofactor/product', err); continue; }
-    // The factors multiply back to E(n) exactly — told from its digit count and leading
-    // digits (isOwnNumber), so no value need be loaded.
-    if (!isOwnNumber(product.toString(), e.n)) continue;
-
-    const kept = e.factors.filter(f => !suspects.includes(f));
-    e.factors  = kept;
-    e.status   = kept.length ? 'partial' : 'composite';
-    e.cofactor = null;
-    if (rec) { rec.factors = kept; rec.status = kept.length ? 'CF' : 'C'; }
-    if (fdbFactors[fdbKeyOf(e.n)]) fdbFactors[fdbKeyOf(e.n)] = { factors: kept };
-    fixed++;
-  }
-  if (fixed) {
-    saveFDBCache(fdbCache);
-    addLog('Repaired ' + fixed + ' entr' + (fixed === 1 ? 'y' : 'ies') + ' where an unfactored cofactor had been stored as a prime factor (falsely showing as fully factored)', 'warn');
-  }
-  // Only mark the migration complete if it actually finished; otherwise it resumes
-  // next load rather than leaving part of the database unrepaired forever.
-  if (!ranOut) localStorage.setItem('eulerFDB_bogusCofactorFix_v2', '1');
-  else addLog('Data repair paused at its time budget — will continue on next load', '');
-}
-
-// One-time: clear "FactorDB undetermined" marks that a network failure wrote.
-//
-// Until the refusal-vs-failure fix (in the in-browser check, since removed), ANY failed check marked the entry — a timeout,
-// an aborted fetch, a dead CORS proxy. That records a verdict about the NUMBER from
-// a failure of the TRANSPORT, and the status then reads "We asked — FactorDB has no
-// factorisation for this", which is simply untrue: we never got an answer.
-//
-// TARGETED, not a blanket clear. A genuine refusal is FactorDB seeing the request
-// and declining it, which in practice means the number was too large for the
-// endpoint. So this clears marks only on entries SMALL enough that FactorDB should
-// have answered — leaving any legitimate refusal in place. On the live data every
-// one of the 2,650 marks is below that threshold, which is itself the evidence that
-// they are transport failures rather than verdicts.
-//
-// Entries are NOT excluded from checking by this mark, so nothing is unblocked by
-// running it. What it fixes is the data saying something false.
-function migrateFalseFdbUnknown() {
-  if (localStorage.getItem('eulerFDB_falseUnknown_v1')) return;
-  let cleared = 0;
-  try {
-    const limit = confirmedQueryDigits();
-    const s = loadFdbUnknownSet();
-    if (s.size) {
-      for (const n of [...s]) {
-        const e = entryByN(n);
-        if (!e || !entryDigits(e)) continue;
-        if (entryDigits(e) > limit) continue;      // plausibly a real refusal — leave it
-        s.delete(n);
-        if (e.status === 'fdb-unknown' || e.status === 'unknown') e.status = 'composite';
-        e._fdbUnknown = false;
-        cleared++;
-      }
-      if (cleared) { saveFdbUnknownSet(s); markDirty('FactorDB status corrections'); }
-    }
-    localStorage.setItem('eulerFDB_falseUnknown_v1', '1');
-  } catch (e) { logSwallowed('migrate/falseUnknown', e); return; }
-  if (cleared) {
-    addLog(cleared + ' "FactorDB undetermined" mark(s) cleared — they were written by '
-      + 'failed queries, not by FactorDB declining. Those entries can be checked again.', 'ok');
-  }
-}
-
-function migrateSigmaHashes() {
-  if (localStorage.getItem('eulerFDB_sigmaHash_v1')) return;
-  const data = loadECM();
-  let convertedSigmas = 0, touchedAttempts = 0;
-  for (const attempts of Object.values(data)) {
-    if (!Array.isArray(attempts)) continue;
-    for (const a of attempts) {
-      if (!Array.isArray(a.sigmas) || !a.sigmas.length) continue;
-      let changed = false;
-      const rehashed = a.sigmas.map(s => {
-        if (/^\d{9,}$/.test(String(s))) { changed = true; convertedSigmas++; return _hashStr(String(s)); }
-        return s;
-      });
-      if (changed) {
-        // Dedup again after hashing — two distinct raw sigmas could (astronomically
-        // rarely) hash to the same value; a Set here just means that rare case
-        // costs one lost dedup slot, not a crash or corrupted count.
-        a.sigmas = Array.from(new Set(rehashed));
-        touchedAttempts++;
-      }
-    }
-  }
-  if (touchedAttempts > 0) {
-    saveECM(data);
-    addLog('Compacted ' + convertedSigmas + ' sigma value' + (convertedSigmas===1?'':'s') + ' across ' + touchedAttempts + ' run' + (touchedAttempts===1?'':'s') + ' (storage size reduction)', 'ok');
-  }
-  localStorage.setItem('eulerFDB_sigmaHash_v1', '1');
 }
 
 // Dedicated storage for fdb-unknown n values — persists independently of eulerValues loading
@@ -2249,11 +2053,6 @@ function slimEcmMap(d) {
   return slimmed;
 }
 function saveECM(d) {
-  // The yield calibration is derived from this data, so it is stale the moment
-  // this is written. It was never invalidated anywhere — computed once per session
-  // and then kept, so importing a log full of new finds left every recommendation
-  // scored against the yield from before the import.
-  invalidateYieldCalib();
   _ecmCache = d; // update cache immediately
   invalidateCpuTotal(); // ECM changed → recompute total CPU on next renderStats
   invalidateNextRunCache(); // ECM changed → recompute recommended-run times
@@ -2354,7 +2153,6 @@ function loadHistory() {
 }
 function saveHistory(h) {
   _historyCache = h;
-  invalidateYieldCalib();   // finds changed; the measured yield is now stale
   _provIndex = null; // index is derived — rebuild on next query
   // An import that finds hundreds of factors holds the write: the list is 77,000 rows,
   // and writing it out once per factor was 8 ms each — see holdHistorySaves.
@@ -2477,19 +2275,7 @@ function historyStartDate() {
 
 function loadChangelog() {
   try {
-    const entries = JSON.parse(kvGet(CHANGELOG_KEY) || '[]');
-    // Strip any large cofactor/factor strings from old entries (backward compat cleanup)
-    return entries.map(e => {
-      if (!e.detail) return e;
-      // Remove "Cofactor: <long number>" and "Factors: <long numbers>" from detail
-      const clean = e.detail
-        .replace(/Cofactor: \d+/g, '')
-        .replace(/New factors: [\d\s×^]+/g, '')
-        .replace(/Factors: [\d\s×^]+/g, '')
-        .replace(/\.\s*$/, '')
-        .trim();
-      return { ...e, detail: clean };
-    });
+    return JSON.parse(kvGet(CHANGELOG_KEY) || '[]');
   } catch { return []; }
 }
 function saveChangelog(c) {
@@ -2572,42 +2358,7 @@ function currentQueryCap() {
   if (l.minFail) return Math.max(QUERY_FLOOR_DIGITS, l.minFail - 1);
   return QUERY_CEILING_DIGITS;
 }
-// Back-compat name — several call sites and UI strings still read this.
-// Kept only as a legacy alias; all live checks use currentQueryCap(), which
-// reflects what has actually been measured rather than this fixed floor.
-const QUERY_MAX_DIGITS = QUERY_FLOOR_DIGITS;
 
-// Largest size CONFIRMED to work from the browser. The other half of the pair
-// above, and the two must not be confused — conflating them has already produced
-// one real failure.
-//
-//   currentQueryCap()      what is still worth ATTEMPTING. Sits at the 500,000
-//                          sanity ceiling until a rejection has actually been
-//                          recorded, so it is optimistic on purpose: a number
-//                          should get a genuine try before being written off.
-//
-//   confirmedQueryDigits() what is KNOWN to work. Never optimistic. Everything
-//                          above it is unproven, and unproven is precisely the
-//                          territory euler.py check exists to cover.
-//
-// Use the cap to decide whether to try one query. Use this to decide whether a
-// whole batch belongs in the browser at all — because there the cost of being
-// wrong is a run of failures rather than one, and each failure is a wasted
-// 64 KiB request that a person is sitting and watching.
-//
-// Was inline in exportFDBCheckList, where the same expression also had a copy in
-// the test harness — so the rule existed three times and no test touched the real
-// one.
-function confirmedQueryDigits() {
-  const l = loadQueryLimits();
-  // A recorded rejection is the tighter and more direct bound: it was measured,
-  // not inferred from the last success.
-  if (l.minFail) return l.minFail - 1;
-  if (l.maxOk)   return l.maxOk;
-  // Nothing measured either way — no evidence anything is out of reach, so fall
-  // back to what we would be willing to attempt.
-  return currentQueryCap();
-}
 
 // Parse a B1/B2 bound that may be written as "3e6", "3000000", or "3,000,000".
 // Returns a Number (0 if blank/invalid). Used everywhere ECM/P±1 bounds are read.
@@ -3259,23 +3010,6 @@ let sortMode     = 'default'; // 'default' | 'n-desc' | 'cof-*' | 'nfac-*' | 'cp
 // REPLAY — restore FDB discoveries from cache into allEntries on page load
 // ─────────────────────────────────────────────────────────────────────────────
 function replayFDBCache() {
-  // ── Migrate: strip ^1 from factors + strip last factor from CF entries (was cofactor) ──
-  let migrated = false;
-  for (const key of Object.keys(fdbCache)) {
-    const entry = fdbCache[key];
-    if (entry.factors && Array.isArray(entry.factors)) {
-      // Only strip ^1 suffixes — do NOT strip CF last factor (data is already clean,
-      // cofactor stripping happens at FDB-response time, not on every load)
-      let cleaned = entry.factors.map(f => typeof f === 'string' ? f.replace(/\^1$/,'') : f);
-      if (cleaned.join() !== entry.factors.join()) {
-        fdbCache[key] = { ...entry, factors: cleaned };
-        if (cleaned.length) fdbFactors[key] = { factors: cleaned };
-        migrated = true;
-      }
-    }
-  }
-  if (migrated) { saveFDBCache(fdbCache); console.log('Migrated: stripped ^1 from cached factors'); }
-
   let restored = 0;
   // entryByN is the shared index. This used to build its own local copy — the
   // comment here read "index entries by n once, so we don't do allEntries.find()
@@ -3287,21 +3021,11 @@ function replayFDBCache() {
     const entry = entryByN(n);
     if (!entry) continue;
 
-    // If this was a cofactor lookup and it resolved
     const effectiveStatus = status === 'UN' ? 'FF' : status;
     // "FactorDB proved it" — from FactorDB's own answer. A factorisation completed
     // HERE is full too, but its factors are not FactorDB-confirmed primes.
     const said = fdbAnswer(cached);
     const fdbProved = !!said && ['FF', 'P', 'PRP', 'UN'].includes(said.status);
-    if (entry.cofactor === number && ['FF','P','PRP'].includes(effectiveStatus)) {
-      const fdbFactors = (factors || []).filter(f => f && f !== '1');
-      entry.factors  = sortFactorsAsc([...(entry.factors || []), ...fdbFactors]);
-      entry.cofactor = null;
-      entry.status   = 'full';
-      entry._fdbVerified = fdbProved;
-      entry._resolvedViaCofactor = number;
-      restored++;
-    }
 
     // If this was a FULL-VALUE lookup and it resolved, override to full — even if
     // the entry is 'attempted' due to ECM logs.
@@ -3309,8 +3033,9 @@ function replayFDBCache() {
     // The `number === entry.val` check is essential and was missing. Without it a
     // COFACTOR lookup that came back FF also landed here, and since this branch
     // REPLACES entry.factors with only the queried number's factors, it discarded
-    // every factor found separately for the entry. The cofactor case is already
-    // handled correctly by the branch above, which merges instead of replacing.
+    // every factor found separately for the entry. (A record under a cofactor had a
+    // branch of its own, which merged; nothing has filed one since every key became
+    // E(n), and it went on 17 Dec 2026.)
     if (number === fdbKeyOf(n) && ['FF','P','PRP'].includes(effectiveStatus)) {
       const fdbFactors = (factors || []).filter(f => f && f !== '1');
       entry.factors  = sortFactorsAsc(fdbFactors);
@@ -3947,7 +3672,7 @@ async function tryResolveCompositeViaFDB(compositeStr) {
     // recorded the composite as one and could mark the entry fully factored.
     if (!['FF', 'CF', 'P', 'PRP'].includes(status)) return [];
     const allFactors = (data.factors || [])
-      .map(f => Array.isArray(f) ? (f[1] === 1 ? String(f[0]) : `${f[0]}^${f[1]}`) : String(f))
+      .map(f => Array.isArray(f) ? (Number(f[1]) > 1 ? `${f[0]}^${f[1]}` : String(f[0])) : String(f))
       .filter(f => f && f !== '1' && f !== compositeStr && f.split('^')[0] !== compositeStr);
     if (!allFactors.length) return [];
     // Same handling as applyFdbResult: for a partial (CF) result, the LAST listed
@@ -4608,8 +4333,7 @@ function ecmProbability(digits, curves, b1) {
 // Over a long run of curves the two agree (74 curves at 1/74 each: 63.5% against 63.2%).
 function ecmMissAll(q, n) {
   if (!(n > 0) || !(q > 0)) return 1;
-  if (q >= 1) return 0;
-  return Math.exp(n * Math.log1p(-q));
+  return Math.exp(n * Math.log1p(-q));        // q = 1 (never above: ecmCurveProb caps it) gives exp(−∞) = 0
 }
 
 // The inverse: how many curves, each with chance q, reach a combined chance P.
@@ -6370,9 +6094,8 @@ function resetEntryData(n) {
   const e = entryByN(n);
   if (e) {
     if (fdbCache[fdbKeyOf(e.n)])            delete fdbCache[fdbKeyOf(e.n)];
-    if (e.cofactor && fdbCache[e.cofactor]) { delete fdbCache[e.cofactor]; delete fdbFactors[e.cofactor]; }
     e.status = 'composite'; e.factors = []; e.cofactor = null;
-    delete e._fdbVerified; delete e._resolvedViaCofactor;
+    delete e._fdbVerified;
   }
   saveFDBCache(fdbCache);
   const ecmAll = loadECM();
@@ -7422,19 +7145,6 @@ function pm1ExportNote(keeping, continuing) {
 // answer: "1" at the platform made a Windows batch, which send-ecm.ps1 cannot start.
 // Anything else is asked again, with a note — five times at most: a prompt that keeps
 // giving the same wrong answer is broken, and then nothing is chosen.
-const PLATFORM_ANSWER = /^(win|windows|bat|w|linux|sh|bash|l)$/i;
-const RANK_ANSWER = /^(|1|2|f|factors?|c|complete|completion)$/i;     // empty: the default, as before
-function promptChoice(text, def, valid, hint) {
-  let note = '';
-  for (let i = 0; i < 5; i++) {
-    const a = prompt(note + text, def);
-    if (a === null) return null;
-    const t = String(a).trim();
-    if (valid.test(t)) return t;
-    note = 'Not an answer to this question: "' + t.slice(0, 40) + '". ' + hint + '\n\n';
-  }
-  return null;
-}
 // PURE: the name a worker keeps a P-1 state under — the entry, and a fingerprint of
 // what follows E(n) on its line of the numbers file ("/PRODUCT"; nothing; or, where the
 // product could not be formed, the number itself).
@@ -7540,39 +7250,7 @@ function pm1ShellLines() {
 // Export the fastest recommended ECM/P-1/P+1 runs across all numbers as runnable
 // GMP-ECM commands + a human summary. Ranked by value (odds/time), capped at a
 // user-chosen count (asked for at export time, default/remembered value 1000).
-// Wrap a single core's run lines in the standard header/footer (single-machine,
-// single-core export — the original behaviour).
-function singleShText(lines, importFile, runs) {
-  const dateStr = new Date().toISOString().slice(0,10);
-  const totalSec = runs.reduce((s, r) => s + (r.cpuTime || 0), 0);
-  const header =
-    '#!/bin/bash\n' +
-    '# GMP-ECM run list - ' + runs.length + ' best-value runs - ' + dateStr + '\n' +
-    '# Est. total: ' + fmtCpuTime(totalSec) + ' on one core.\n' +
-    '# Requires ecm_numbers.txt (downloaded alongside this file) in the SAME folder.\n' +
-    '# Install GMP-ECM first if needed:  sudo apt-get install -y gmp-ecm\n' +
-    '# Writes ' + importFile + ' (load into the app via "Import ECM results").\n' +
-    '# If you Ctrl+C early, everything kept so far is already in ' + importFile + '.\n' +
-    '#\n' +
-    '# To run detached so it survives closing the SSH session:\n' +
-    '#   setsid bash ecm_runs.sh > ecm_runs.log 2>&1 < /dev/null &\n' +
-    '\n' +
-    'set -u\n' +
-    // Prefer a local ./ecm binary, else whatever is on PATH — mirrors the
-    // Windows script's ".\\ecm.exe else ecm.exe" resolution.
-    'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)\n' +
-    'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install with: sudo apt-get install -y gmp-ecm"; exit 1; }\n\n' +
-    (runs.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines().join('\n') + '\n' : '');
-  const footer =
-    '\necho\n' +
-    'grep -E "Found|Factor found" ' + importFile + ' > ecm_factors.log 2>/dev/null\n' +
-    'echo ============================================================\n' +
-    'echo "Done (or stopped). Factors: ecm_factors.log"\n' +
-    'echo "IMPORTANT: do NOT re-run this script to resume - import ' + importFile + '"\n' +
-    'echo "into the app, then Export runs again for the reduced list."\n' +
-    'echo ============================================================\n';
-  return header + lines.join('\n') + footer;
-}
+// Wrap a single core's run lines in the standard header/footer (Windows, one core).
 
 function singleBatchText(lines, importFile, runs) {
   const dateStr = new Date().toISOString().slice(0,10);
@@ -7736,23 +7414,76 @@ function dealRunsToWorkers(runs, coresPerMachine) {
                              runs: w.idx.sort((a, b) => a - b).map(i => runs[i]) }));
 }
 
-// PURE: the files one machine's share of an ECM export was written under. A one-core
-// export uses the plain names; anything more is per machine and core.
+// PURE: one machine's Linux batch — ONE script holding its numbers files and worker
+// scripts; run on the server it writes them out beside itself and starts every worker,
+// detached. (Since 17 Dec 2026. It was a numbers file and a worker per core, a launcher
+// and a page of instructions: 19 files for eight cores, and a second export in Downloads
+// arrived as "name(1)" and mixed two batches.) The files go in as here-documents with a
+// quoted delimiter, so bash writes them out byte for byte and expands nothing (15 MB of
+// 50,000-digit lines in 0.1 s, measured). A LIST OF PIECES, as the numbers files were:
+// joined into one string, every number would be copied again (see numbersParts).
+// o: { machine, machines, name, date, login, runs, cores: [{ numbers, numbersParts(),
+// worker, workerText }] } — the cores that have runs.
+const ECM_BATCH_EOF = 'ECM_BATCH_EOF';
+function ecmBatchParts(o) {
+  const m = o.machine, log = (w) => w.replace(/\.sh$/, '.log'), login = cleanLogin(o.login);
+  for (const c of o.cores) if (c.workerText.split('\n').includes(ECM_BATCH_EOF)) throw new Error('a worker script holds the batch delimiter');
+  const P = [[
+    '#!/bin/bash',
+    '# GMP-ECM batch - machine ' + m + ' of ' + o.machines + ' - ' + o.cores.length + ' worker(s), ' + o.runs + ' runs - ' + o.date,
+    ...(login !== 'you@server' ? ['# server: ' + login] : []),
+    '# Run on the server, in ~/ecm:  bash ' + o.name + '   (py euler.py send copies it there and runs it).',
+    '# It writes its numbers files and worker scripts beside itself and starts every worker,',
+    '# detached: they carry on after you log out. Each writes ecm_import_m' + m + '_cN.txt;',
+    '# py euler.py get stops them and brings those back (get --finish lets the runs in progress end).',
+    '# Do NOT run it again to resume: import the results, then Export ECM again.',
+    '#',
+    '# On the server:  pgrep -c ecm                     how many are running',
+    '#                 tail -f ' + log(o.cores[0].worker) + '     one worker, live',
+    '#                 free -h                          swap in use? stop a couple of workers',
+    '# P-1 runs keep their stage 1 in ~/ecm_save, about 2 bytes per digit of the number (none is',
+    '# written with less than 1 GB free); a run stopped in its stage 2 keeps its stage 1, one',
+    '# stopped earlier starts again. Leave the folder there: deleting it loses only time.',
+    '',
+    'set -u',
+    'cd "$(dirname "$0")" || exit 1',
+    'if command -v pgrep >/dev/null 2>&1 && pgrep -x ecm >/dev/null; then',
+    '  echo "GMP-ECM is still running here - stop it and import its results first (py euler.py get)."; exit 3',
+    'fi',
+    '[ -x ./ecm ] || command -v ecm >/dev/null 2>&1 || { echo "GMP-ECM is not installed: sudo apt-get install -y gmp-ecm"; exit 1; }',
+    '', ''].join('\n')];
+  for (const c of o.cores) {
+    P.push('cat > ' + c.numbers + " <<'" + ECM_BATCH_EOF + "'\n");
+    for (const piece of c.numbersParts()) P.push(piece);
+    P.push(ECM_BATCH_EOF + '\n');
+    P.push('cat > ' + c.worker + " <<'" + ECM_BATCH_EOF + "'\n" + c.workerText + ECM_BATCH_EOF + '\n');
+  }
+  P.push('\n' + o.cores.map(c => 'setsid bash ' + c.worker + ' > ' + log(c.worker) + ' 2>&1 < /dev/null &').join('\n') + '\n'
+    + 'disown -a 2>/dev/null || true\n'
+    + 'echo "Started ' + o.cores.length + ' worker(s) on machine ' + m + ', ' + o.runs + ' runs. Each writes ecm_import_m' + m + '_cN.txt."\n');
+  return P;
+}
+
+// PURE: the files one machine's share of an ECM export was written under. Linux: one
+// batch file per machine (ecmBatchParts), which writes per-core workers and results.
+// Windows: a one-core export uses the plain names; anything more is per machine and core.
 function ecmMachineFiles(cores, m, ext) {
   const single = cores.reduce((x, y) => x + y, 0) === 1;
   const k = cores[m - 1];
+  if (ext === '.sh') return { k, batch: 'ecm_batch_m' + m + '.sh', worker: 'ecm_worker_m' + m + '_c*.sh',
+                              results: 'ecm_import_m' + m + '_c*.txt', files: 1 };
   return single
     ? { k, numbers: 'ecm_numbers.txt', worker: 'ecm_runs' + ext, results: 'ecm_import.txt', files: 2 }
     : { k, numbers: 'ecm_numbers_m' + m + '_c*.txt', worker: 'ecm_worker_m' + m + '_c*' + ext,
         results: 'ecm_import_m' + m + '_c*.txt', files: k * 2 };
 }
 
-// RUN_ON_SERVER.txt: how to run the export — one section per machine. It used machine
+// RUN_ON_SERVER_WINDOWS.txt: how to run a Windows export — one section per machine.
+// (A Linux export needs none since 17 Dec 2026: its batch file says it, and the summary.) It used machine
 // 1's file names with the TOTAL core count, so for "24,16,8" it copied only machine
 // 1's files, expected 96 where 48 exist, started workers 1–48 on a 24-core box, and
 // never mentioned machines 2 and 3.
-function serverNotes(isSh, cores, ext, opts) {
-  const login = cleanLogin(opts && opts.login), sudo = /^root@/.test(login) ? '' : 'sudo ';
+function windowsNotes(cores, ext) {
   const multi = cores.length > 1;
   const header = (m, k) => {
     if (!multi) return [];
@@ -7764,94 +7495,25 @@ function serverNotes(isSh, cores, ext, opts) {
     'ECM again — the app recomputes what is still worth doing and the next list',
     'will be shorter.',
   ];
-  if (!isSh) {
-    const blocks = cores.map((_, i) => {
-      const f = ecmMachineFiles(cores, i + 1, ext);
-      return [...header(i + 1, f.k),
-        '1. Copy ' + f.numbers + ' and ' + f.worker + ' to the target machine',
-        '   (' + f.files + ' files). Any shared folder or USB stick will do.',
-        '',
-        '2. Install GMP-ECM if it is not there. There is no package manager, so take a',
-        '   build from https://gitlab.inria.fr/zimmerma/ecm and put ecm.exe beside the',
-        '   scripts, or anywhere on PATH.',
-        '',
-        '3. Start one worker per core, each in its own window:',
-        ...Array.from({ length: f.k }, (_, c) => '     start "" ' + f.worker.replace('*', String(c + 1))),
-        '',
-        '4. When they finish, copy ' + f.results + ' back and use',
-        '   "Import ECM results" in the app. It takes all of them at once.',
-        ''];
-    });
-    return ['RUNNING THESE ON ANOTHER WINDOWS MACHINE', '========================================', '',
-            ...blocks.flat(), ...closing].join('\r\n') + '\r\n';
-  }
   const blocks = cores.map((_, i) => {
-    const f = ecmMachineFiles(cores, i + 1, ext), k = f.k;
-    return [...header(i + 1, k),
-      'From your own computer, in the folder your browser saved the files in (usually',
-      'Downloads), make the folder on the server and copy the files up. scp comes with',
-      'ssh, so if you can log in you can do this — no upload site needed:',
+    const f = ecmMachineFiles(cores, i + 1, ext);
+    return [...header(i + 1, f.k),
+      '1. Copy ' + f.numbers + ' and ' + f.worker + ' to the target machine',
+      '   (' + f.files + ' files). Any shared folder or USB stick will do.',
       '',
-      '    ssh ' + login + ' "mkdir -p ~/ecm"',
-      '    scp ' + f.numbers + ' ' + f.worker + ' ' + login + ':~/ecm/',
+      '2. Install GMP-ECM if it is not there. There is no package manager, so take a',
+      '   build from https://gitlab.inria.fr/zimmerma/ecm and put ecm.exe beside the',
+      '   scripts, or anywhere on PATH.',
       '',
-      'On Windows, scp cannot expand the * — let PowerShell list the files instead:',
+      '3. Start one worker per core, each in its own window:',
+      ...Array.from({ length: f.k }, (_, c) => '     start "" ' + f.worker.replace('*', String(c + 1))),
       '',
-      '    scp (Get-ChildItem ' + f.numbers + ', ' + f.worker + ').Name ' + login + ':~/ecm/',
-      '',
-      'Then, on the server:',
-      '',
-      '    ssh ' + login,
-      '    cd ~/ecm',
-      '',
-      '    # First time only: a minimal Debian/Ubuntu has no GMP-ECM.',
-      '    ' + sudo + 'apt-get update && ' + sudo + 'apt-get install -y gmp-ecm',
-      '',
-      '    ls ' + f.numbers + ' ' + f.worker + ' | wc -l      # expect ' + f.files,
-      '',
-      '    # Start every worker. setsid + < /dev/null is what makes them survive you',
-      '    # logging out; a plain & does not.',
-      '    for f in ' + f.worker + '; do setsid bash "$f" > "${f%.sh}.log" 2>&1 < /dev/null & done',
-      '',
-      '    pgrep -c ecm                      # expect ' + k,
-      '',
-      'Then disconnect (exit). To check on it later:',
-      '',
-      '    pgrep -c ecm                      # how many are still running',
-      '    tail -f ' + f.worker.replace(/\.sh$/, '.log').replace('*', '1') + '   # one worker, live (Ctrl+C stops watching)',
-      '    grep -c "Step 2 took" ' + f.results + '   # finished curves, per worker',
-      '    grep -ch Found ' + f.results + '     # factors found so far',
-      '    free -h                           # see below',
-      '',
-      'If free -h shows swap in use, stop a couple of workers. ' + k + ' concurrent',
-      'stage-2 runs on large cofactors can outgrow a small box, and swapping costs',
-      'more than the extra cores gain. On a shared-core VPS, ' + k + ' workers may not',
-      'give ' + k + 'x throughput either.',
-      '',
-      'To stop early without losing finished curves — the scripts first, so no new',
-      'run starts, then the curves:',
-      '',
-      "    pkill -f 'bash " + f.worker.split('*')[0].replace(/\.sh$/, '') + "'; pkill -x ecm",
-      '',
-      'Bring the results back the same way, from your own computer — any time, even',
-      'while they run (curves already imported are not counted twice):',
-      '',
-      '    scp ' + login + ':~/ecm/' + f.results + ' .',
+      '4. When they finish, copy ' + f.results + ' back and use',
+      '   "Import ECM results" in the app. It takes all of them at once.',
       ''];
   });
-  return ['RUNNING THESE ON A LINUX SERVER OVER SSH', '========================================', '',
-          ...blocks.flat(),
-          'Then use "Import ECM results" in the app — it takes all of them at once.',
-          '',
-          'P-1 runs keep the state of their stage 1 on the server, in ~/ecm_save — one file',
-          'per number — and the next, higher P-1 run on a number continues from it. A P-1',
-          'run stopped during its stage 2 keeps its stage 1 too; stopped earlier it starts',
-          'again, as before. Leave that folder where it is. Deleting it loses nothing but',
-          'time: every P-1 run then starts from the beginning again. A file is some 2 bytes',
-          'per digit of its number (250 KB for the largest; about 2 GB once every number',
-          'has one), and none is written while less than 1 GB is free on that disk.',
-          '',
-          ...closing].join('\n') + '\n';
+  return ['RUNNING THESE ON ANOTHER WINDOWS MACHINE', '========================================', '',
+          ...blocks.flat(), ...closing].join('\r\n') + '\r\n';
 }
 
 // PURE: a server login safe to put into a command — user@host and nothing else —
@@ -7872,28 +7534,22 @@ function ecmRunSteps(isSh, cores, ext, opts) {
     const m = i + 1, f = ecmMachineFiles(cores, m, ext), k = f.k;
     if (cores.length > 1) out.push({ heading: 'Machine ' + m + ' of ' + cores.length + ' — ' + k + ' core' + (k === 1 ? '' : 's') });
     if (isSh) {
-      const logs = f.worker.replace(/\.sh$/, '.log'), log1 = logs.replace('*', '1');
-      const stopPat = 'bash ' + f.worker.split('*')[0].replace(/\.sh$/, '');
+      const py = localWin ? 'py' : 'python3', mArg = cores.length > 1 ? ' --machine ' + m : '';
+      const server = m > 1 || login === 'you@server' ? ' --server ' + login : '';
       out.push(
-        { label: 'On your own computer — create the folder on the server:', cmd: 'ssh ' + login + ' "mkdir -p ~/ecm"' },
-        ...(localWin
-          ? [{ label: 'Go to the folder your browser saved the files in (usually Downloads) — in PowerShell:', cmd: 'cd $HOME\\Downloads' },
-             { label: 'Copy them up (PowerShell lists the files for scp, which cannot expand the * on Windows):',
-               cmd: 'scp (Get-ChildItem ' + f.numbers + ', ' + f.worker + ').Name ' + login + ':~/ecm/' }]
-          : [{ label: 'Copy them up, from the folder your browser saved them in:', cmd: 'scp ' + f.numbers + ' ' + f.worker + ' ' + login + ':~/ecm/' }]),
-        { label: 'Log in:', cmd: 'ssh ' + login },
-        { label: 'Go to the folder:', cmd: 'cd ~/ecm' },
-        { label: 'First time only — install GMP-ECM (a minimal Debian or Ubuntu has none):', cmd: sudo + 'apt-get update && ' + sudo + 'apt-get install -y gmp-ecm' },
-        { label: 'Check the files arrived — expect ' + f.files + ':', cmd: 'ls ' + f.numbers + ' ' + f.worker + ' | wc -l' },
-        { label: 'Start every worker. setsid and < /dev/null keep them running after you log out; a plain & does not:',
-          cmd: 'for f in ' + f.worker + '; do setsid bash "$f" > "${f%.sh}.log" 2>&1 < /dev/null & done' },
-        { label: 'Check they are running — expect ' + k + ', fewer as they finish. Then log out with exit; they carry on:', cmd: 'pgrep -c ecm' },
-        { label: 'Later — watch one worker live (Ctrl+C stops watching, not the worker):', cmd: 'tail -f ' + log1 },
-        { label: 'Finished curves so far, per worker:', cmd: 'grep -c "Step 2 took" ' + f.results },
-        { label: 'Factors found so far:', cmd: 'grep -ch Found ' + f.results },
-        { label: 'Memory — if swap is in use, stop a couple of workers: swapping costs more than the extra cores gain:', cmd: 'free -h' },
-        { label: 'To stop early without losing finished curves — the scripts first, so no new run starts, then the curves:', cmd: "pkill -f '" + stopPat + "'; pkill -x ecm" },
-        { label: 'Bring the results back — on your own computer, any time, even while they run (curves already imported are not counted twice):', cmd: 'scp ' + login + ':~/ecm/' + f.results + ' .' });
+        { label: 'With euler.py, on your own computer in its folder: it copies ' + f.batch + ' to the server, checks nothing still runs there, and starts it — '
+            + k + ' worker' + (k === 1 ? '' : 's') + ', detached:', cmd: py + ' euler.py send' + mArg + server },
+        { label: 'Later, bring the results back: it stops the workers first (add --finish to let the runs in progress end). Then Import ECM results:',
+          cmd: py + ' euler.py get' + mArg + server },
+        { label: 'Or by hand. First time only — install GMP-ECM (a minimal Debian or Ubuntu has none):',
+          cmd: 'ssh ' + login + ' "' + sudo + 'apt-get update && ' + sudo + 'apt-get install -y gmp-ecm"' },
+        { label: 'Make the folder and copy the batch up, from the folder your browser saved it in:',
+          cmd: 'ssh ' + login + ' "mkdir -p ~/ecm" && scp ' + f.batch + ' ' + login + ':~/ecm/' },
+        { label: 'Start it — it writes its workers beside itself and starts them, detached; they carry on after you log out:',
+          cmd: 'ssh ' + login + ' "cd ~/ecm && bash ' + f.batch + '"' },
+        { label: 'Finished curves so far, per worker:', cmd: 'ssh ' + login + ' "grep -c \'Step 2 took\' ~/ecm/' + f.results + '"' },
+        { label: 'Bring the results back by hand — any time, even while they run (curves already imported are not counted twice):',
+          cmd: 'scp "' + login + ':~/ecm/' + f.results + '" .' });
     } else {
       out.push(
         { label: 'Copy ' + f.numbers + ' and ' + f.worker + ' to the machine (' + f.files + ' files) — a shared folder or USB stick will do.' },
@@ -8000,11 +7656,8 @@ function completionOdds(cofactorDigits, factorDigits, clearedDigits) {
 //
 // Falls back to the exact decimal cofactor only on the rare path where the product
 // cannot be formed, so a malformed factor list never produces a wrong expression.
-function ecmInputFor(e) {
-  const parts = ecmInputParts(e);
-  return parts ? parts.join('') : null;
-}
-// The same line IN PIECES: [E(n)] or [E(n), "/PRODUCT"]. The export writes its numbers
+//
+// In pieces: [E(n)] or [E(n), "/PRODUCT"]. The export writes its numbers
 // files from these, so the 50,000 digits of E(n) are the string the page already holds
 // — never a second copy with "/PRODUCT" on the end (see numbersParts in the export).
 function ecmInputParts(e) {
@@ -8185,6 +7838,142 @@ function spreadSeed() {
   return s;
 }
 
+// ── Export ECM: one form ─────────────────────────────────────────────────────
+// Every question of the export on one page, Enter to export, Esc to cancel. It asked
+// them one after another, up to eight browser prompts — an answer typed into the
+// wrong one was taken for that one (a "1" for "Rank runs by" landed on the platform),
+// and a browser can be told to stop showing prompts at all.
+//
+// Filled in with last time's answers, except two that stay at their default every
+// time, as they did: "Which entries" (blank — all) and "Rank runs by" (factors
+// found). Remembered, either would quietly narrow or reorder a LATER export whose
+// maker forgot it was set — a range is a one-off adjustment, not a preference.
+const EXPORT_PREFS = {
+  cap: 'eulerFDB_exportCap_v1', weight: FDBW_KEY, queue: 'eulerFDB_exportQueueMode_v1',
+  cores: 'eulerFDB_exportCores_v1', platform: 'eulerFDB_exportPlatform_v1', login: 'eulerFDB_serverLogin_v1',
+};
+// PURE: the form's starting values, from what `get` (localStorage.getItem) holds.
+function exportFormDefaults(get) {
+  const v = (k, d) => { try { const x = get(EXPORT_PREFS[k]); return x == null ? d : String(x); } catch (e) { return d; } };
+  return {
+    cap: v('cap', '1000'), range: '', weight: v('weight', '1'),
+    queue: v('queue', 'add') === 'replace' ? 'replace' : 'add', cores: v('cores', ''),
+    platform: v('platform', 'bat') === 'sh' ? 'linux' : 'win', login: v('login', ''), rank: '1',
+  };
+}
+// PURE: "Which entries". Blank: all. "500-600" (or 500 to 600, 500,600, -600, 500-):
+// an E(n) range; "594": that one. "<t20" (or <20, below t20, under 20): only entries
+// whose ECM has not reached t20 — the backlog below a frontier, cheapest work first.
+// null: not a range.
+function parseExportRange(text) {
+  const t = String(text == null ? '' : text).trim();
+  if (!t) return { min: -Infinity, max: Infinity, frontier: 0 };
+  const fm = t.match(/^(?:<|below\s*|under\s*)t?(\d+)$/i);
+  if (fm) { const f = parseInt(fm[1]); return f > 0 ? { min: -Infinity, max: Infinity, frontier: f } : null; }
+  const rm = t.match(/(\d+)?\s*[-–—to,]+\s*(\d+)?/i) || [null, t, t];
+  let min = rm[1] != null ? parseInt(rm[1]) : -Infinity, max = rm[2] != null ? parseInt(rm[2]) : Infinity;
+  if (Number.isNaN(min) || Number.isNaN(max)) return null;
+  if (min > max) [min, max] = [max, min];
+  return { min, max, frontier: 0 };
+}
+// PURE: the form's answers (strings, as typed) → { settings, save } for the export
+// and for next time, or { errors: { field: message } } to show beside the fields.
+function readExportForm(f, ctx) {
+  const errors = {};
+  const capText = String(f.cap == null ? '' : f.cap).trim();
+  const budget = parseRunBudget(capText, ctx.fallbackCount || 1000);
+  if (budget.kind === 'unknown') errors.cap = 'Not understood: "' + budget.text + '". A number of runs (400) or of CPU time (8h, 90m, 2d).';
+  const range = parseExportRange(f.range);
+  if (!range) errors.range = 'Blank for all, an E(n) range such as 500-600, or <t20.';
+  const w = parseFloat(String(f.weight == null ? '' : f.weight).trim());
+  if (!isFinite(w)) errors.weight = 'A number: 1 for no preference, 2 to count them twice, 0 to leave them out.';
+  const coresText = String(f.cores == null ? '' : f.cores).trim();
+  let coresPerMachine = coresText.split(',').map(x => parseInt(x.trim())).filter(x => x > 0);
+  if (coresText && !coresPerMachine.length) errors.cores = 'Cores per machine: 8, or 24,16,8 for three machines — blank for one core.';
+  if (!coresPerMachine.length) coresPerMachine = [1];
+  if (Object.keys(errors).length) return { errors };
+  const isSh = f.platform === 'linux';
+  const queueMode = ctx.visitor ? 'contributor' : !ctx.held ? 'none' : f.queue === 'replace' ? 'replace' : 'add';
+  const loginText = String(f.login == null ? '' : f.login).trim();
+  const login = isSh && cleanLogin(loginText) !== 'you@server' ? loginText : '';
+  const FDB_WEIGHT = Math.max(0, w);
+  return {
+    settings: { budget, frontierBelow: range.frontier, rangeMin: range.min, rangeMax: range.max, FDB_WEIGHT, queueMode,
+                coresPerMachine, isSh, GOAL_COMPLETE: f.rank === '2', login },
+    // Saved only what was asked: the queue only when something was queued, the server only for Linux.
+    save: { cap: capText, weight: String(FDB_WEIGHT), queue: ctx.held && !ctx.visitor ? queueMode : null,
+            cores: coresText, platform: isSh ? 'sh' : 'bat', login: isSh ? login : null },
+  };
+}
+// PURE: the form's markup. Every text is escaped.
+function exportFormHtml(d, ctx) {
+  const e = escHtml;
+  const text = (name, label, value, help) => `
+    <label class="ef-row"><span class="ef-label">${e(label)}</span>
+      <input name="${name}" value="${e(value)}" autocomplete="off" spellcheck="false">
+      <span class="ef-help">${e(help)}</span><span class="ef-error" data-error="${name}"></span></label>`;
+  const choices = (name, value, opts) => `<span class="ef-choices">${opts.map(([v, t]) =>
+    `<label><input type="radio" name="${name}" value="${v}"${v === value ? ' checked' : ''}> ${e(t)}</label>`).join('')}</span>`;
+  const radios = (name, label, value, opts, helpHtml, extra) => `
+    <div class="ef-row ef-inline" role="radiogroup" aria-label="${e(label)}"><span class="ef-label">${e(label)}</span>
+      ${choices(name, value, opts)}${extra || ''}${helpHtml ? `<span class="ef-help">${helpHtml}</span>` : ''}</div>`;
+  return `<form class="export-form" novalidate>
+    <div class="ef-title">Export ECM runs</div>
+    ${text('cap', 'How much work', d.cap, '400 = that many runs, best first · 8h, 90m, 2d = as many as fit in that CPU time')}
+    ${text('range', 'Which entries', d.range, 'blank = all · 500-600 = an E(n) range · <t20 = entries whose ECM is below t20')}
+    ${text('weight', 'Weight for entries nothing is known about', d.weight, '1 = no preference · 2 = count them twice · 0 = leave them out')}
+    ${text('cores', 'Cores per machine', d.cores, '8 = one machine · 24,16,8 = three machines · blank = one core')}
+    ${ctx.held ? radios('queue', 'Queued runs', d.queue, [['add', 'add — for another machine'], ['replace', 'replace — it is stopped or done']],
+        (ctx.heldLines || []).map(x => '• ' + e(x)).join('<br>') + '<br>Replace releases it: import its results first.') : ''}
+    ${radios('platform', 'Platform', d.platform, [['linux', 'Linux'], ['win', 'Windows']], '',
+        `<label class="ef-login">server <input name="login" value="${e(d.login)}" placeholder="user@host — blank for a placeholder" autocomplete="off" spellcheck="false"></label>`)}
+    ${radios('rank', 'Rank runs by', d.rank, [['1', 'factors found'], ['2', 'completing a number']], 'Completing favours small cofactors: a much shorter, different list.')}
+    <div class="ef-buttons"><span class="ef-hint">Enter exports · Esc cancels</span><button type="button" data-cancel>Cancel</button><button type="submit" class="ef-go">Export</button></div>
+  </form>`;
+}
+// The form on screen. Resolves to readExportForm's { settings, save }, or null when
+// cancelled. Enter in any field exports; a field that cannot be read says so beside
+// it and keeps the form open.
+function askExportSettings(ctx) {
+  return new Promise((resolve) => {
+    const old = document.getElementById('exportFormOverlay');
+    if (old) old.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'exportFormOverlay';
+    overlay.className = 'export-form-overlay';
+    overlay.innerHTML = exportFormHtml(ctx.defaults, ctx);
+    document.body.appendChild(overlay);
+    const form = overlay.querySelector('form');
+    const onKey = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); done(null); } };
+    const done = (v) => { document.removeEventListener('keydown', onKey, true); overlay.remove(); resolve(v); };
+    document.addEventListener('keydown', onKey, true);
+    form.querySelector('[data-cancel]').onclick = () => done(null);
+    const showLogin = () => { overlay.querySelector('.ef-login').hidden = form.elements.platform.value !== 'linux'; };
+    form.addEventListener('change', showLogin);
+    showLogin();
+    // Enter on a radio button too, not only in a text field.
+    form.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); form.requestSubmit(); }
+    });
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const val = (n) => (form.elements[n] ? form.elements[n].value : '');
+      const r = readExportForm({ cap: val('cap'), range: val('range'), weight: val('weight'), queue: val('queue'),
+                                 cores: val('cores'), platform: val('platform'), login: val('login'), rank: val('rank') }, ctx);
+      overlay.querySelectorAll('.ef-error').forEach(x => { x.textContent = ''; });
+      if (r.errors) {
+        for (const [k, m] of Object.entries(r.errors)) { const el = overlay.querySelector('[data-error="' + k + '"]'); if (el) el.textContent = m; }
+        const first = form.elements[Object.keys(r.errors)[0]];
+        if (first && first.focus) { first.focus(); if (first.select) first.select(); }
+        return;
+      }
+      done(r);
+    });
+    form.elements.cap.focus();
+    form.elements.cap.select();
+  });
+}
+
 async function exportNextRuns() {
  try {
   if (!valuesIndexed()) {
@@ -8192,159 +7981,31 @@ async function exportNextRuns() {
     return;
   }
   showAllEntriesFor('the ECM export');     // it asks for its own range
-  const lastCap = localStorage.getItem('eulerFDB_exportCap_v1') || '1000';
-  const capInput = prompt(
-    'How much work to export?\n\n'
-    + '  400      that many runs, best value first\n'
-    + '  8h       as many runs as fit in 8 CPU-hours\n'
-    + '  90m      …or 90 minutes;  2d also works\n\n'
-    + 'A time budget takes runs in ranked order until it is spent, so you get the\n'
-    + 'best work that fits rather than a count you have to convert in your head.',
-    String(lastCap));
-  if (capInput === null) return; // cancelled
-  const budget = parseRunBudget(capInput, Math.max(1, parseInt(lastCap) || 1000));
-  if (budget.kind === 'unknown') {
-    alert('Did not understand "' + budget.text + '".\n\n'
-      + 'Use a plain number for a run count, or a number with a unit for a time\n'
-      + 'budget: 400, 8h, 90m, 2d. Nothing has been exported.');
-    return;
+  // Every question on one form, last time's answers filled in: Enter exports
+  // (askExportSettings). Its answers, read and checked by readExportForm:
+  const visitor = isVisitor();
+  const held = visitor ? [] : activeBatches(loadQueue(), Date.now());
+  const storedCap = (() => { try { return localStorage.getItem(EXPORT_PREFS.cap); } catch (e) { return null; } })();
+  const form = await askExportSettings({
+    defaults: exportFormDefaults((k) => localStorage.getItem(k)), visitor, held: held.length > 0,
+    heldLines: held.map(b => {
+      const ents = new Set(b.runs.map(r => r[0])).size, done = (b.done || []).length;
+      return 'exported ' + String(b.at).slice(0, 10) + ' — ' + b.runs.length.toLocaleString() + ' runs on '
+        + ents.toLocaleString() + ' entries' + (done ? ', ' + done.toLocaleString() + ' imported' : '');
+    }),
+    fallbackCount: Math.max(1, parseInt(storedCap) || 1000),
+  });
+  if (!form) return; // cancelled
+  for (const [k, v] of Object.entries(form.save)) {
+    if (v != null) try { localStorage.setItem(EXPORT_PREFS[k], v); } catch (e) { logSwallowed('export/savePrefs:' + k, e); }
   }
+  const { budget, frontierBelow, rangeMin, rangeMax, FDB_WEIGHT, queueMode, coresPerMachine, isSh, GOAL_COMPLETE, login } = form.settings;
   const CAP = budget.kind === 'count' ? budget.count : Infinity;
-  try { localStorage.setItem('eulerFDB_exportCap_v1', capInput.trim()); } catch(e) { logSwallowed('export/saveCap', e); }
-
-  // Range always defaults to "all" (not remembered) — a range restriction is a
-  // one-off adjustment for this export, not a standing preference; remembering it
-  // would risk silently narrowing a LATER export the user forgot they'd limited.
-  // The range prompt also accepts a FRONTIER band, because "everything that has not
-  // reached t20 yet" is the shape of an actual campaign and picking it out of a
-  // 10,000-entry list by hand is not. Same box rather than another prompt: it is
-  // the same question — which entries — asked a different way.
-  const rangeInput = prompt(
-    'Which entries?\n\n'
-    + '  (blank)   all of them\n'
-    + '  500-600   an E(n) range\n'
-    + '  <t20      only entries whose ECM has not reached t20 — the backlog\n'
-    + '            below a frontier, cheapest work first', '');
-  if (rangeInput === null) return; // cancelled
-
-  // "<t20" / "<20" / "below t20"
-  let frontierBelow = 0;
-  const fm = rangeInput.trim().match(/^(?:<|below\s*|under\s*)t?(\d+)$/i);
-  if (fm) {
-    frontierBelow = parseInt(fm[1]);
-    if (!isFinite(frontierBelow) || frontierBelow <= 0) frontierBelow = 0;
-  }
-  let rangeMin = -Infinity, rangeMax = Infinity;
-  const rm = frontierBelow ? null
-    : (rangeInput.trim().match(/(\d+)?\s*[-–—to,]+\s*(\d+)?/i) || (rangeInput.trim() ? [null, rangeInput.trim(), rangeInput.trim()] : null));
-  if (!frontierBelow && rangeInput.trim() && rm) {
-    if (rm[1] != null) rangeMin = parseInt(rm[1]);
-    if (rm[2] != null) rangeMax = parseInt(rm[2]);
-    if (rangeMin > rangeMax) [rangeMin, rangeMax] = [rangeMax, rangeMin];
-  }
-
-  // ── Priority for entries FactorDB has no factorisation for ────────────────
-  // A factor found on one of these is worth more than the raw odds suggest: nobody
-  // else is looking at them, FactorDB has nothing to contribute, and your own ECM is
-  // the only thing that will ever move them. Entries FactorDB already knows may well
-  // be picked up by someone else's work, and a factor there is more likely to be
-  // rediscovery than discovery.
-  //
-  // That is a judgement about what the work is FOR, not something the probability
-  // model can express — so it is asked rather than assumed, and 1 (no preference)
-  // leaves the ranking exactly as it was.
-  const lastW = parseFloat(localStorage.getItem(FDBW_KEY)) || 1;
-  const wInput = prompt(
-    'Prioritise entries nothing is known about?\n\n'
-    + 'Two kinds qualify, and either is enough:\n\n'
-    + '  • NO KNOWN FACTORS — nothing has been found on it at all, so a first\n'
-    + '    factor is both the likeliest find and the most useful one.\n'
-    + '  • FACTORDB HAS NOTHING — we asked and FactorDB came back with nothing, so\n'
-    + '    your ECM is the only thing that will move it.\n\n'
-    + '  1    no preference — rank purely by odds per CPU-second\n'
-    + '  2    count them as twice as valuable\n'
-    + '  5    strong preference\n'
-    + '  0    exclude them entirely (work only on numbers FactorDB knows)\n\n'
-    + 'Any positive number works; it multiplies their ranking score.',
-    String(lastW));
-  if (wInput === null) return;
-  const FDB_WEIGHT = Math.max(0, parseFloat(wInput));
-  if (!isFinite(FDB_WEIGHT)) { alert('That is not a number.'); return; }
-  try { localStorage.setItem(FDBW_KEY, String(FDB_WEIGHT)); } catch(e) { logSwallowed('export/saveWeight', e); }
-
-  // ── Runs already queued on your machines ────────────────────────────────────
-  // Your own export ignored your queue, so a second export — for a second computer —
-  // picked largely the same runs as the first. Now it asks: ADD plans around the
-  // queued runs (new work for another machine); REPLACE releases the queued batch and
-  // plans afresh (you stopped it, or imported what it did). The release happens only
-  // once the export completes — cancelling half-way changes nothing.
-  // A contributor's export always plans around your queue (see the queue section).
-  let queueMode = isVisitor() ? 'contributor' : 'none';
-  if (!isVisitor()) {
-    const held = activeBatches(loadQueue(), Date.now());
-    if (held.length) {
-      const QMODE_KEY = 'eulerFDB_exportQueueMode_v1';
-      let lastMode = 'add';
-      try { lastMode = localStorage.getItem(QMODE_KEY) || 'add'; } catch (e) { logSwallowed('export/qmodeRead', e); }
-      const lines = held.map(b => {
-        const ents = new Set(b.runs.map(r => r[0])).size, done = (b.done || []).length;
-        return '  • exported ' + String(b.at).slice(0, 10) + ' — ' + b.runs.length.toLocaleString() + ' runs on '
-          + ents.toLocaleString() + ' entries' + (done ? ', ' + done.toLocaleString() + ' imported' : '');
-      }).join('\n');
-      const ans = prompt('Runs are queued on your machines:\n' + lines + '\n\n'
-        + '  add       this export is for ANOTHER machine — plan around the queued runs,\n'
-        + '            so nothing already handed out is repeated\n'
-        + '  replace   that batch is stopped or done (import its results first) —\n'
-        + '            release it and plan afresh\n', lastMode);
-      if (ans === null) return;
-      const a = ans.trim().toLowerCase();
-      if (/^r/.test(a)) queueMode = 'replace';
-      else if (!a || /^a/.test(a)) queueMode = 'add';
-      else { alert('Please answer "add" or "replace". Nothing has been exported.'); return; }
-      try { localStorage.setItem(QMODE_KEY, queueMode); } catch (e) { logSwallowed('export/qmodeSave', e); }
-    }
-  }
-
-  // ── Distribution across machines/cores ──────────────────────────────────────
-  // Asked BEFORE the runs are chosen: how many cores may run P-1/P+1 decides how
-  // much P±1 work fits (fillBalanced). Format: cores per machine, comma-separated.
-  const CORES_KEY = 'eulerFDB_exportCores_v1';
-  let lastCores = '';
-  try { lastCores = localStorage.getItem(CORES_KEY) || ''; } catch (e) { logSwallowed('export/coresRead', e); }
-  const spec = prompt(
-    'Which machines will run this, and how many cores each?\n\n' +
-    'Enter cores per machine, comma-separated:\n' +
-    '  "24"        = one machine with 24 cores\n' +
-    '  "24,16,8"   = three machines (24, 16, 8 cores)\n\n' +
-    'Leave blank for a single one-core batch (the old behaviour).\n' +
-    'A sixth of each machine\'s cores may run P-1/P+1 (memory), and the export is\n' +
-    'balanced so those finish when the rest do.',
-    lastCores);
-  // null = cancelled; '' = single-core fallback
-  if (spec === null) return;
-  try { localStorage.setItem(CORES_KEY, spec.trim()); } catch (e) { logSwallowed('export/coresSave', e); }
-  let coresPerMachine = spec.split(',').map(s => parseInt(s.trim())).filter(x => x > 0);
-  if (!coresPerMachine.length) coresPerMachine = [1];
   const totalCores = coresPerMachine.reduce((a, b) => a + b, 0);
-
-  // ── Target platform ─────────────────────────────────────────────────────────
-  // Windows .bat (cmd + PowerShell) or Linux .sh (bash). Remembered between
-  // exports since it's a standing property of where the work gets run.
-  // Asked BEFORE the runs are planned, because the plan depends on it: a kept P-1
-  // stage 1 is on YOUR Linux server (pm1ShellLines), and only a run made there
-  // continues from it. A Windows batch, or a contributor's machine, gets the P-1
-  // steps of a full run — and their price.
-  const PLATFORM_KEY = 'eulerFDB_exportPlatform_v1';
-  const prevPlatform = localStorage.getItem(PLATFORM_KEY) || 'bat';
-  const platAns = promptChoice(
-    'Target platform for the run scripts?\n\n' +
-    '  "win"    = Windows .bat (cmd + PowerShell, ecm.exe)\n' +
-    '  "linux"  = Linux .sh (bash, ecm)\n\n' +
-    'Scripts are generated natively for the platform you pick — no conversion step.',
-    prevPlatform === 'sh' ? 'linux' : 'win', PLATFORM_ANSWER, 'Answer win or linux.');
-  if (platAns === null) return; // cancelled
-  const isSh = /^(linux|sh|bash|l)$/i.test(platAns.trim());
-  localStorage.setItem(PLATFORM_KEY, isSh ? 'sh' : 'bat');
+  // The platform comes BEFORE the runs are planned, because the plan depends on it: a
+  // kept P-1 stage 1 is on YOUR Linux server (pm1ShellLines), and only a run made there
+  // continues from it. A Windows batch, or a contributor's machine, gets the P-1 steps
+  // of a full run — and their price.
   const keptHere = isSh && !isVisitor();
 
   const queuedNow = (queueMode === 'contributor' || queueMode === 'add') ? activeQueuedRuns(loadQueue(), Date.now()) : [];
@@ -8428,14 +8089,7 @@ async function exportNextRuns() {
   // completing a number is a different one, and it points at entirely different
   // entries — the small-cofactor tail rather than the 57,000-digit monsters where
   // a find advances nothing measurable.
-  const GOAL_COMPLETE = /^(c|complete|completion|2)$/i.test(
-    (promptChoice('Rank runs by:\n\n'
-      + '  1 = factors found  (default — best for contributing to FactorDB)\n'
-      + '  2 = COMPLETING a number  (favours small cofactors, where a find can '
-      + 'actually finish the factorisation)\n\n'
-      + 'Most entries here have cofactors far too large to ever complete by ECM, so '
-      + 'option 2 will produce a much shorter and very different list.', '1', RANK_ANSWER,
-      'Answer 1 (factors found) or 2 (completing a number).') || '1').trim());
+  // (GOAL_COMPLETE comes from the form: "Rank runs by".)
 
   const eff = r => (r.gain / Math.max(r.cpuTime, RUN_MIN_SEC))
     * (r.fdbUnknown ? FDB_WEIGHT : 1)
@@ -8511,18 +8165,7 @@ async function exportNextRuns() {
   // Resolve B1/B2 to plain integers for the command line.
   const b1int = r => Math.round(r.rawB1 || 0);
 
-  // The server the steps are for — remembered, so their commands come ready to paste.
-  let login = '';
-  if (isSh) {
-    const LOGIN_KEY = 'eulerFDB_serverLogin_v1';
-    let lastLogin = '';
-    try { lastLogin = localStorage.getItem(LOGIN_KEY) || ''; } catch (e) { logSwallowed('export/loginRead', e); }
-    const ans = prompt('The server to run these on, as user@host (for example root@152.53.112.123).\n\n'
-      + 'The steps will use it, ready to paste. Leave blank for a placeholder.', lastLogin);
-    if (ans === null) return;
-    login = cleanLogin(ans) === 'you@server' ? '' : ans.trim();
-    try { localStorage.setItem(LOGIN_KEY, login); } catch (e) { logSwallowed('export/loginSave', e); }
-  }
+  // (login — the server the steps are for, so their commands come ready to paste — is from the form.)
   // Which shell your own computer copies the files from: on Windows, scp needs PowerShell's help.
   const localWin = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent || '');
   // Line endings are NOT cosmetic here. A .sh written with CRLF fails on Linux
@@ -8654,51 +8297,76 @@ async function exportNextRuns() {
     return parts;
   };
   const multi = totalCores > 1 || coresPerMachine.length > 1;
+  // A core's worker: its runs, one after another, each into its import file.
+  const workerFor = (machine, lc, myRuns, numbersFile, importFile) => {
+    const w = isSh ? [
+      '#!/bin/bash',
+      '# Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
+      '# Written by ecm_batch_m' + machine + '.sh beside ' + numbersFile + ', which it reads.',
+      '',
+      'set -u',
+      'cd "$(dirname "$0")"',
+      'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)',
+      'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install: sudo apt-get install -y gmp-ecm"; exit 1; }',
+      '',
+      ...(myRuns.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines() : []),
+    ] : [
+      '@echo off',
+      'rem Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
+      'rem Requires ' + numbersFile + ' (downloaded alongside this file) in the SAME folder.',
+      'title ECM m' + machine + ' core ' + lc,
+      '',
+    ];
+    let coreSec = 0;
+    myRuns.forEach((r, i) => { coreSec += r.cpuTime; w.push(...runLinesFor(r, 'm'+machine+'c'+lc+' '+(i+1)+'/'+myRuns.length, myRuns.length, importFile, numbersFile, i)); });
+    if (isSh) {
+      w.push('echo');
+      w.push('grep -E "Found|Factor found" ' + importFile + ' > ecm_factors_m' + machine + '_c' + lc + '.log 2>/dev/null');
+      w.push('echo "Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app."');
+    } else {
+      w.push('echo.');
+      w.push('findstr /C:"Found" /C:"Factor found" ' + importFile + ' > ecm_factors_m' + machine + '_c' + lc + '.log');
+      w.push('echo Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app.');
+      w.push('pause'); // keeps the window open
+    }
+    return w.join(EOL) + EOL;
+  };
 
-  if (!multi) {
-    // Single core, single machine — one simple batch (original behaviour).
+  if (!multi && !isSh) {
+    // Windows, one core: one simple batch.
     const importFile = 'ecm_import.txt';
     const numbersFile = 'ecm_numbers.txt';
     const lines = [];
     coreRuns[0].forEach((r, i) => lines.push(...runLinesFor(r, (i+1)+'/'+coreRuns[0].length, coreRuns[0].length, importFile, numbersFile, i)));
-    // Numbers file uses the platform's own line ending — a CRLF numbers file read
-    // by `sed` on Linux yields a trailing \r that becomes part of the number.
     filesToDownload.push({ name: numbersFile, text: numbersParts(coreRuns[0]) });
-    filesToDownload.push({
-      name: 'ecm_runs' + ext,
-      text: isSh ? singleShText(lines, importFile, coreRuns[0])
-                 : singleBatchText(lines, importFile, coreRuns[0]),
-    });
+    filesToDownload.push({ name: 'ecm_runs' + ext, text: singleBatchText(lines, importFile, coreRuns[0]) });
   } else {
-    // One launcher .bat per machine. The launcher spawns each of that machine's
-    // cores in its own parallel window (start "" cmd /c ...), each running a worker
-    // routine that does its slice and writes its own ecm_import_mM_cC.txt file.
     coresPerMachine.forEach((cores, mi) => {
       const machine = mi + 1;
-      // Gather this machine's global core indices.
+      // This machine's global core indices.
       const myCoreIdx = coreOwner
         .map((o, gi) => ({ ...o, gi }))
         .filter(o => o.machine === machine)
         .map(o => o.gi);
-
-      const headerLines = isSh ? [
-        '#!/bin/bash',
-        '# GMP-ECM launcher - machine ' + machine + ' of ' + coresPerMachine.length + ' - ' + cores + ' cores - ' + dateStr,
-        '# Launches ' + cores + ' ecm processes (one per core), each detached via setsid so',
-        '# they survive closing this terminal / dropping the SSH session.',
-        '# Install GMP-ECM first if needed:  sudo apt-get install -y gmp-ecm',
-        '# Each core writes its own ecm_import_m' + machine + '_cN.txt.',
-        '# When all finish: load ALL ecm_import_m' + machine + '_c*.txt into the app',
-        '# ("Import ECM results"), or combine first: cat ecm_import_m' + machine + '_c*.txt > ecm_import.txt',
-        '# Do NOT re-run to resume - import the results, then Export runs again.',
-        '#',
-        '# Check progress:  ps aux | grep ecm | grep -v grep',
-        '#                  tail -f ecm_worker_m' + machine + '_c1.log',
-        '',
-        'set -u',
-        'cd "$(dirname "$0")"',
-        '',
-      ] : [
+      // Its cores that have runs, in order, with their files.
+      const mine = myCoreIdx.map((gi, localIdx) => ({ gi, lc: localIdx + 1 })).filter(c => coreRuns[c.gi].length)
+        .map(({ gi, lc }) => {
+          const numbers = 'ecm_numbers_m' + machine + '_c' + lc + '.txt', importFile = 'ecm_import_m' + machine + '_c' + lc + '.txt';
+          return { lc, runs: coreRuns[gi], numbers, numbersParts: numbersParts(coreRuns[gi]),
+                   worker: 'ecm_worker_m' + machine + '_c' + lc + ext,
+                   workerText: workerFor(machine, lc, coreRuns[gi], numbers, importFile) };
+        });
+      if (isSh) {
+        // Linux: ONE file per machine, holding all of it (ecmBatchParts).
+        if (!mine.length) return;
+        const name = 'ecm_batch_m' + machine + '.sh';
+        filesToDownload.push({ name, text: () => ecmBatchParts({ machine, machines: coresPerMachine.length, name, date: dateStr, login,
+                                                                  runs: mine.reduce((a, c) => a + c.runs.length, 0), cores: mine }) });
+        return;
+      }
+      // Windows: a launcher per machine that opens one window per core, and each core's
+      // numbers file and worker beside it.
+      const head = [
         '@echo off',
         'rem GMP-ECM launcher - machine ' + machine + ' of ' + coresPerMachine.length + ' - ' + cores + ' cores - ' + dateStr,
         'rem Launches ' + cores + ' parallel ecm windows (one per core). ecm.exe must be',
@@ -8707,73 +8375,15 @@ async function exportNextRuns() {
         'rem ("Import ECM results"), or combine them first (copy /b ecm_import_m' + machine + '_c*.txt ecm_import.txt).',
         'rem Do NOT re-run to resume - import the results, then Export runs again.',
         '',
+        ...mine.map(c => 'start "ECM m' + machine + ' core ' + c.lc + '" cmd /c ' + c.worker),
+        'echo Launched ' + mine.length + ' core window(s) on machine ' + machine + (mine.length < cores ? ' (' + (cores - mine.length) + ' had no runs)' : '') + '.',
+        'echo Each writes ecm_import_m' + machine + '_cN.txt - import them when done.',
       ];
-      const launchLines = [];
-      let launchedOnThisMachine = 0;
-      myCoreIdx.forEach((gi, localIdx) => {
-        const lc = localIdx + 1;
-        if (!coreRuns[gi].length) return; // nothing assigned to this core — don't launch an empty window
-        const wname = 'ecm_worker_m' + machine + '_c' + lc + ext;
-        if (isSh) {
-          launchLines.push('chmod +x ' + wname);
-          launchLines.push('setsid bash ' + wname + ' > ecm_worker_m' + machine + '_c' + lc + '.log 2>&1 < /dev/null &');
-        } else {
-          launchLines.push('start "ECM m' + machine + ' core ' + lc + '" cmd /c ' + wname);
-        }
-        launchedOnThisMachine++;
-      });
-      headerLines.push(...launchLines);
-      if (isSh) {
-        headerLines.push('disown -a 2>/dev/null || true');
-        headerLines.push('echo "Launched ' + launchedOnThisMachine + ' core process(es) on machine ' + machine + (launchedOnThisMachine < cores ? ' (' + (cores - launchedOnThisMachine) + ' had no runs to assign)' : '') + '."');
-        headerLines.push('echo "Each writes ecm_import_m' + machine + '_cN.txt - import them when done."');
-        headerLines.push('echo "Safe to close this session now; runs continue in the background."');
-      } else {
-        headerLines.push('echo Launched ' + launchedOnThisMachine + ' core window(s) on machine ' + machine + (launchedOnThisMachine < cores ? ' (' + (cores - launchedOnThisMachine) + ' had no runs to assign — fewer runs than cores)' : '') + '.');
-        headerLines.push('echo Each writes ecm_import_m' + machine + '_cN.txt - import them when done.');
+      filesToDownload.push({ name: 'ecm_runs_machine' + machine + ext, text: head.join(EOL) + EOL });
+      for (const c of mine) {
+        filesToDownload.push({ name: c.numbers, text: c.numbersParts });
+        filesToDownload.push({ name: c.worker, text: c.workerText });
       }
-      filesToDownload.push({ name: 'ecm_runs_machine' + machine + ext, text: headerLines.join(EOL) + EOL });
-
-      // Worker batch per core on this machine — skip cores with nothing to do.
-      myCoreIdx.forEach((gi, localIdx) => {
-        const lc = localIdx + 1;
-        const myRuns = coreRuns[gi];
-        if (!myRuns.length) return;
-        const importFile = 'ecm_import_m' + machine + '_c' + lc + '.txt';
-        const numbersFile = 'ecm_numbers_m' + machine + '_c' + lc + '.txt';
-        const w = isSh ? [
-          '#!/bin/bash',
-          '# Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
-          '# Requires ' + numbersFile + ' (downloaded alongside this file) in the SAME folder.',
-          '',
-          'set -u',
-          'cd "$(dirname "$0")"',
-          'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)',
-          'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install: sudo apt-get install -y gmp-ecm"; exit 1; }',
-          '',
-          ...(myRuns.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines() : []),
-        ] : [
-          '@echo off',
-          'rem Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
-          'rem Requires ' + numbersFile + ' (downloaded alongside this file) in the SAME folder.',
-          'title ECM m' + machine + ' core ' + lc,
-          '',
-        ];
-        let coreSec = 0;
-        myRuns.forEach((r, i) => { coreSec += r.cpuTime; w.push(...runLinesFor(r, 'm'+machine+'c'+lc+' '+(i+1)+'/'+myRuns.length, myRuns.length, importFile, numbersFile, i)); });
-        if (isSh) {
-          w.push('echo');
-          w.push('grep -E "Found|Factor found" ' + importFile + ' > ecm_factors_m' + machine + '_c' + lc + '.log 2>/dev/null');
-          w.push('echo "Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app."');
-        } else {
-          w.push('echo.');
-          w.push('findstr /C:"Found" /C:"Factor found" ' + importFile + ' > ecm_factors_m' + machine + '_c' + lc + '.log');
-          w.push('echo Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app.');
-          w.push('pause'); // keeps the window open; pointless (and blocking) for a detached Linux run
-        }
-        filesToDownload.push({ name: numbersFile, text: numbersParts(myRuns) });
-        filesToDownload.push({ name: 'ecm_worker_m' + machine + '_c' + lc + ext, text: w.join(EOL) + EOL });
-      });
     });
   }
 
@@ -8923,16 +8533,14 @@ async function exportNextRuns() {
   sum.push('─'.repeat(RULE));
   sum.push('');
   if (isSh) {
+    const bat = coresPerMachine.length > 1 ? 'ecm_batch_mN.sh (one per machine)' : 'ecm_batch_m1.sh';
     sum.push('HOW TO RUN (Linux):');
-    sum.push('  1. Put every downloaded file in one folder on the target machine.');
-    sum.push('  2. sudo apt-get install -y gmp-ecm      # once per machine');
-    sum.push('  3. chmod +x *.sh');
-    sum.push(multi
-      ? '  4. ./ecm_runs_machine1.sh              # launches all cores, detached'
-      : '  4. setsid bash ecm_runs.sh > ecm_runs.log 2>&1 < /dev/null &');
-    sum.push('     Detached runs survive closing the terminal / SSH session.');
-    sum.push('  5. Check on it:  ps aux | grep ecm | grep -v grep');
-    sum.push('  6. When done, import the ecm_import*.txt file(s) into the app.');
+    sum.push('  py euler.py send      copies ' + bat + ' to the server and starts it');
+    sum.push('  py euler.py get       stops the workers and brings ecm_import_m1_c*.txt back');
+    sum.push('                        (get --finish lets the runs in progress end first)');
+    sum.push('  Then Import ECM results in the app. Without euler.py: copy the batch to ~/ecm on');
+    sum.push('  the server, run  bash ' + (coresPerMachine.length > 1 ? 'ecm_batch_mN.sh' : 'ecm_batch_m1.sh') + '  there, and later copy the');
+    sum.push('  ecm_import_m*_c*.txt files back. The batch file says the rest at its top.');
   } else {
     sum.push('HOW TO RUN (Windows):');
     sum.push('  1. Put every downloaded file in one folder, with ecm.exe.');
@@ -8955,8 +8563,7 @@ async function exportNextRuns() {
   // Written with the REAL file names and core count, so it can be pasted rather
   // than adapted. A generic note would have to be translated every time, which is
   // where mistakes come from.
-  filesToDownload.push({ name: 'RUN_ON_SERVER' + (isSh ? '.txt' : '_WINDOWS.txt'),
-                         text: serverNotes(isSh, coresPerMachine, ext, { login }) });
+  if (!isSh) filesToDownload.push({ name: 'RUN_ON_SERVER_WINDOWS.txt', text: windowsNotes(coresPerMachine, ext) });
 
   // Download every generated file, staggered — browsers block/drop downloads fired
   // in the same tick.
@@ -8995,7 +8602,7 @@ async function exportNextRuns() {
     ? 'Exported ' + top.length + ' runs across ' + totalCores + ' cores / ' + coresPerMachine.length + ' machine(s) → ' + filesToDownload.length + ' files'
       + (top.some(r => r.method === 'P-1' || r.method === 'P+1')
           ? ' · P-1/P+1 on at most ' + dealt.filter(w => w.pm1).length + ' of those cores, for memory' : '')
-    : 'Exported ' + top.length + ' runs (≈' + fmtCpuTime(totalSec) + ' total) → ecm_runs' + ext + ' + ecm_runs_summary.txt') + rangeStr
+    : 'Exported ' + top.length + ' runs (≈' + fmtCpuTime(totalSec) + ' total) → ' + filesToDownload.map(f => f.name).join(' + ')) + rangeStr
     // Report what the weighting actually did, so its effect is visible rather than
     // silently folded into the ordering.
     + (FDB_WEIGHT === 0
@@ -9010,7 +8617,7 @@ async function exportNextRuns() {
   showRunDialog('ECM runs exported', msg + '.', ecmRunSteps(isSh, coresPerMachine, ext, { login, localWin }),
     'Then use Import ECM results in the app — it takes all of them at once. Do NOT re-run the scripts to resume: '
       + 'import first, then Export ECM again — the next list is recomputed, and shorter. These steps are also in '
-      + (isSh ? 'RUN_ON_SERVER.txt' : 'RUN_ON_SERVER_WINDOWS.txt') + '.');
+      + (isSh ? 'ecm_runs_summary.txt and at the top of the batch file' : 'RUN_ON_SERVER_WINDOWS.txt') + '.');
  } catch (err) {
   console.error('exportNextRuns failed:', err);
   alert('Export failed: ' + err.message);
@@ -9154,12 +8761,17 @@ function wellFormedFactor(f) { return /^[1-9]\d*(\^[1-9]\d{0,5})?$/.test(String(
 async function importFDBResults(...args) { return holdingValues(_importFDBResults, args); }
 // What to say about a results file the browser cannot take in. A check of every entry
 // once wrote a 1 GB file — the unfactored cofactors in full — past what a browser
-// can hold as one string; and a run stopped mid-save left a file cut off.
+// can hold as one string; and a run stopped mid-save left a file cut off. Today's
+// euler.py writes neither, and `check --resume` mends both: it rewrites an older
+// full-size file small and keeps every complete answer of a cut-off one. (It replaced
+// the slim and repair commands, 17 Dec 2026.)
 const FDB_RESULTS_MAX_BYTES = 300 * 1024 * 1024;
+function fdbResumeCommand(name) { return '    py euler.py check --resume -o ' + (name || 'fdb_results.json'); }
 function fdbResultsTooBigAdvice(name, bytes) {
-  return name + ' is ' + Math.round(bytes / 1048576).toLocaleString() + ' MB — too large for a browser to read.\n\n'
-    + 'Shrink it first (it keeps every factor; it drops the unfactored cofactors this import discards anyway):\n\n'
-    + '    python euler.py slim ' + name + '\n\nthen import it again.';
+  return name + ' is ' + Math.round(bytes / 1048576).toLocaleString() + ' MB — too large for a browser to read. '
+    + 'An older euler.py wrote it with the unfactored cofactors in full.\n\n'
+    + 'Run the check again with --resume. It keeps every answer, rewrites the file small, and asks FactorDB only about numbers not in it yet:\n\n'
+    + fdbResumeCommand(name) + '\n\nthen import it again.';
 }
 // PURE: when FactorDB gave a results-file answer, in ms: the record's "at" (whole
 // seconds, written by euler.py check since 14 Dec 2026), or null where it has none —
@@ -9179,12 +8791,17 @@ function looksLikeFdbResults(text) {
 function fmtAnswerDay(ms) { try { return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; } catch (e) { return '?'; } }
 async function _importFDBResults(file) {
   if (file && file.size > FDB_RESULTS_MAX_BYTES) { alert(fdbResultsTooBigAdvice(file.name || 'the file', file.size)); return; }
-  let data;
-  try { data = JSON.parse(await file.text()); }
+  let data, text = '';
+  try { text = await file.text(); data = JSON.parse(text); }
   catch(e) {
+    // Cut off: an object that never closes. Told by the text, not the error's wording —
+    // Chrome's for a cut just after a comma ("Expected double-quoted property name")
+    // says nothing of an end.
+    const cutOff = /end of|unexpected end|Unterminated/i.test(e.message) || (/^\s*\{/.test(text) && !/\}\s*$/.test(text));
     alert('Could not read that file as JSON: ' + e.message
-      + (/end of|unexpected end|Unterminated/i.test(e.message) ? '\n\nThe file looks cut off — a run stopped while saving it. '
-        + 'Mend it with  py euler.py repair ' + (file.name || 'the-file.json') + '  and import it again — or re-run the check with --resume, which mends it first.' : ''));
+      + (cutOff ? '\n\nThe file looks cut off — a run stopped while saving it. '
+        + 'Run the check again with --resume. It keeps every complete answer (the original is set aside as .broken) and asks FactorDB only for the rest:\n\n'
+        + fdbResumeCommand(file.name) + '\n\nthen import it again.' : ''));
     return;
   }
 
@@ -11173,9 +10790,10 @@ function applyFdbResult(data, n, numberStr, answeredAt) {
   const status = rawStatus === 'UN' ? 'FF'
                : (KNOWN_FDB_STATUSES.includes(rawStatus) ? rawStatus : 'U');
 
-  // Parse factors: arrays come as [base, exp]; collapse exp===1
+  // Parse factors: arrays come as [base, exp]; an exponent of 1 — a number or the text
+  // "1" — is no exponent. (Records written before were cleaned on every load, until 17 Dec 2026.)
   const allFdbFactors = (data.factors || [])
-    .map(f => Array.isArray(f) ? (f[1] === 1 ? String(f[0]) : `${f[0]}^${f[1]}`) : String(f))
+    .map(f => Array.isArray(f) ? (Number(f[1]) > 1 ? `${f[0]}^${f[1]}` : String(f[0])) : String(f))
     .filter(f => f && f !== '1');
 
   // CF: FactorDB lists known primes plus (usually) one composite cofactor as the
@@ -11620,110 +11238,11 @@ function workingDigitsFor(e) {
   return { digits: entryDigits(e), exact: false };
 }
 
-// How many finds a level needs before its measured rate is worth believing.
-//
-// 30 is where a Poisson band narrows to roughly ±35% — wide, but decisively
-// better than a model that has never been checked. Below it the estimate swings
-// more than the thing it is trying to correct, so the theory is left alone.
-const YIELD_CALIB_MIN_FINDS = 30;
-
-// Compare measured yield against what the model predicted, per level.
-//
-// Returns, for every level: the finds, the model's expectation, their ratio, a
-// 95% interval on that ratio, and a verdict on whether it is usable. The ratio is
-// the calibration — >1 means the model is pessimistic at that level, <1 optimistic.
-//
-// The interval is Poisson on the FIND COUNT, which is the only random quantity
-// here; curves and expectation are known exactly. With zero finds there is no
-// estimate at all, only a one-sided upper bound (3/expected, the 95% rule for
-// k=0), and saying so is the point — a level with 287,650 curves and no finds is
-// evidence of a small rate, not of a zero one.
-function yieldCalibration(rows) {
-  const out = {};
-  for (const r of (rows || [])) {
-    const k = r.finds || 0;
-    const exp = r.expFinds || 0;
-    if (exp <= 0) {
-      // Finds with no expectation behind them means the two came from different
-      // windows — the exact fault this accumulator was moved to avoid. Saying so
-      // beats reporting "no runs" beside a non-zero find count.
-      out[r.d] = { d: r.d, finds: k, expected: 0, ratio: null, lo: null, hi: null,
-                   usable: false,
-                   verdict: k > 0 ? 'finds but no tracked runs — windows disagree'
-                                  : 'no tracked runs at this level' };
-      continue;
-    }
-    if (k === 0) {
-      out[r.d] = { d: r.d, finds: 0, expected: exp, ratio: null,
-                   lo: 0, hi: 3 / exp, usable: false,
-                   verdict: 'bound only — no finds yet' };
-      continue;
-    }
-    // Poisson 95% on a count of k, normal approximation (k >= 1 here and the
-    // verdict below refuses anything small enough for that to matter).
-    const se = Math.sqrt(k);
-    const ratio = k / exp;
-    const lo = Math.max(0, (k - 1.96 * se) / exp);
-    const hi = (k + 1.96 * se) / exp;
-    const usable = k >= YIELD_CALIB_MIN_FINDS;
-    out[r.d] = { d: r.d, finds: k, expected: exp, ratio, lo, hi, usable,
-                 verdict: usable ? 'measured'
-                        : 'too few finds (' + k + ' < ' + YIELD_CALIB_MIN_FINDS + ')' };
-  }
-  return out;
-}
-
-// pFactorExists, corrected by measured yield where the measurement holds up.
-//
-// A HYBRID on purpose. Only t10 and t15 have enough finds to calibrate against —
-// t20 has ten finds across 236,582 curves and t25 upward have none at all — so
-// replacing the model wholesale would trade a known approximation for noise. Each
-// level uses whichever it has grounds for, and the report says which.
-let _yieldCalibCache = null;
-function invalidateYieldCalib() { _yieldCalibCache = null; scheduleYieldCalibWarm(); }
-
-// The calibration is built in the BACKGROUND — once startup is done, and again when
-// saving goes quiet after anything cleared it — so opening an entry finds it ready.
-// Built on demand instead, the first modal after every reload or import waited ~2
-// seconds for a scan of every logged run. Only the page switches this on, at the end
-// of startup; the tests never do, so they start no stray timers. Its state lives on the
-// function itself, so any harness that loads the function has everything it needs.
-function scheduleYieldCalibWarm(delayMs) {
-  const w = scheduleYieldCalibWarm;
-  if (!w.enabled || typeof window === 'undefined') return;
-  if (w.timer) clearTimeout(w.timer);                           // a burst of saves: wait until it ends
-  w.timer = setTimeout(() => {
-    w.timer = null;
-    (window.requestIdleCallback || (cb => setTimeout(cb, 1)))(() => {
-      if (_yieldCalibCache) return;                             // already built on demand meanwhile
-      try { yieldCalibFor(ECM_MIN_LEVEL); } catch (e) { logSwallowed('yieldWarm', e); }
-    });
-  }, delayMs == null ? 2000 : delayMs);
-}
-
-// Inject a calibration directly. Exists for tests: the applying half of the hybrid
-// is unreachable without yield data, so without this the only path ever exercised
-// is the fallback — testing the disclaimer instead of the claim.
-function setYieldCalib(c) { _yieldCalibCache = c; }
-
-function yieldCalibFor(d) {
-  if (!_yieldCalibCache) {
-    try { _yieldCalibCache = yieldCalibration(computeYieldByLevel().levels); }
-    catch (e) { logSwallowed('yieldCalibFor', e); _yieldCalibCache = {}; }
-  }
-  return _yieldCalibCache[d] || null;
-}
-
-function pFactorExistsCalibrated(d, totalDigits, provenDigits) {
-  const base = pFactorExists(d, totalDigits, provenDigits);
-  const c = yieldCalibFor(d);
-  if (!c || !c.usable || !isFinite(c.ratio) || c.ratio <= 0) return base;
-  // Clamped: a calibration is a correction, not a licence to rewrite the model.
-  // Anything outside 4x either way is far likelier to be a data problem than a
-  // real property of the number field.
-  const r = Math.min(4, Math.max(0.25, c.ratio));
-  return Math.min(0.5, Math.max(0, base * r));
-}
+// The planner's chance that a factor of a size exists is pFactorExists alone —
+// Mertens' theorem, ln((d+5)/d). Until 17 Dec 2026 it was multiplied, level by level,
+// by our own measured yield (finds against expected, once a level had 30 finds,
+// clamped ×0.25–×4): the owner's rule is the professionals' figures, not our own
+// measurements. The yield report still shows what was found, as information.
 
 // The highest ECM level each unfinished entry has ever reached, aggregated.
 //
@@ -11922,7 +11441,7 @@ function computeYieldByLevel() {
   // would understate every level's yield, in some cases by years of work.
   const stats = {};
   for (const d of levels) stats[d] = { d, curves: 0, cpuSec: 0, runs: 0, finds: 0,
-                                       tCurves: 0, tCpuSec: 0, tRuns: 0, expFinds: 0 };
+                                       tCurves: 0, tCpuSec: 0, tRuns: 0 };
   const pm1 = { curves: 0, cpuSec: 0, runs: 0, finds: 0, tCurves: 0, tCpuSec: 0, tRuns: 0 };
   const startDate = historyStartDate();
   // Runs with no date at all cannot be placed in time. They are counted so the
@@ -11986,25 +11505,6 @@ function computeYieldByLevel() {
         stats[bucket].tCurves += cv;
         stats[bucket].tCpuSec += sec;
 
-        // EXPECTED finds — accumulated over the TRACKED window ONLY, because that
-        // is the window `finds` comes from.
-        //
-        // Effort is known for all time; finds are attributable only from the
-        // tracking start, which is why this table has two column groups at all.
-        // Dividing tracked finds by all-time expectation compares a numerator and
-        // a denominator measured over different periods, and the error is not
-        // small: t20 has 236,728 curves all time and 146 inside the window, so the
-        // ratio came out 1,621x too low and the calibration would have driven the
-        // model down by the clamp on every level whose old work predates tracking.
-        //
-        // Same rule the CPU/FIND column already follows, for the same reason.
-        if (work && work.digits) {       // work is null for a run on an n with no entry
-          try {
-            const pe = pFactorExists(bucket, work.digits);
-            const pf = ecmProbability(bucket, cv, b1n);
-            if (isFinite(pe) && isFinite(pf)) stats[bucket].expFinds += pe * pf;
-          } catch (e) { logSwallowed('yield/expected', e); }
-        }
       }
     }
   }
@@ -12205,8 +11705,8 @@ function probeFreeChars(force) {
   return free;
 }
 // Called wherever storage changes by enough to make a cached reading wrong. It was
-// defined and never called — the same shape as invalidateYieldCalib, which was a
-// real bug: after clearing everything, a cached "headroom low" reading survives for
+// defined and never called — the same shape as an earlier cache of the yield, which
+// was a real bug: after clearing everything, a cached "headroom low" reading survives for
 // up to 60 seconds and describes a store that no longer exists.
 function invalidateProbeFree() { _probeFreeCache = null; }
 
@@ -12305,7 +11805,7 @@ function parseFactorExpr(s) {
   s = s.trim().replace(/[,\s]/g, '');
   if (/^\d+$/.test(s)) return { value: BigInt(s), display: s };
   const pw = s.match(/^(\d+)\^(\d+)$/);
-  if (pw) return { value: BigInt(pw[1]) ** BigInt(pw[2]), display: s }; // keep e.g. "5^5"
+  if (pw) return { value: BigInt(pw[1]) ** BigInt(pw[2]), display: BigInt(pw[2]) === 1n ? pw[1] : s }; // keep e.g. "5^5"; "5^1" is 5
   const mul = s.match(/^(\d+)\*(\d+)$/);
   if (mul) return { value: BigInt(mul[1]) * BigInt(mul[2]), display: String(BigInt(mul[1]) * BigInt(mul[2])) };
   throw new Error('Unsupported expression — use digits, base^exp, or base*mult');
@@ -12905,21 +12405,11 @@ function getNextRunTimeForEntry(e) {
 }
 
 // Get last FDB check info for an entry (used in modal, tile, and sorting).
-// Rechecks write to fdbCache[fdbKeyOf(e.n)], but legacy data may also have a separate
-// cofactor-keyed entry. Pick whichever was checked MOST RECENTLY so the tile
-// reflects the latest rerun (previously it always took the stale cofactor entry).
+// Rechecks write to fdbCache[fdbKeyOf(e.n)], the entry's one record.
 function getFdbCheckInfo(e) {
-  const targets = [
-    fdbKeyOf(e.n),
-    e.cofactor && !e.cofactor.startsWith('(') ? e.cofactor : null,
-  ].filter(Boolean);
-  let best = null;
   // When FACTORDB answered — not when the record last changed (a local find).
-  for (const num of targets) {
-    const said = fdbAnswer(fdbCache[num]);
-    if (said && said.at && (!best || said.at > best.timestamp)) best = { timestamp: said.at, status: said.status };
-  }
-  return best;
+  const said = fdbAnswer(fdbCache[fdbKeyOf(e.n)]);
+  return said && said.at ? { timestamp: said.at, status: said.status } : null;
 }
 
 function fmtFdbDate(timestamp) {
@@ -13341,7 +12831,6 @@ function openModal(n, loaded) {
   // Determine if this entry's factors are all verified prime via FDB (FF status on value or cofactor)
   // Check both the full value AND any cofactor FDB result for FF confirmation
   const entryFDBByVal      = fdbCache[fdbKeyOf(e.n)] || null;
-  const entryFDBByCofactor = e._resolvedViaCofactor ? fdbCache[String(e._resolvedViaCofactor)] : null;
   // "FactorDB says every listed factor is prime." Only an FF/P/PRP verdict supports
   // that: FF means fully factored (so each factor is prime by definition), P and PRP
   // mean the number itself is prime. CF explicitly does not — it is the partial
@@ -13353,19 +12842,14 @@ function openModal(n, loaded) {
   // same way.
   // FactorDB's OWN answer — a factorisation completed here is FF in the record, and
   // read from there showed every factor as "PRIME · FDB".
-  const _fdbVerdict = ((fdbAnswer(entryFDBByVal) || {}).status)
-                   || ((fdbAnswer(entryFDBByCofactor) || {}).status) || null;
+  const _fdbVerdict = ((fdbAnswer(entryFDBByVal) || {}).status) || null;
   const allVerifiedPrime   = ['FF', 'P', 'PRP'].includes(_fdbVerdict) ||
                              e._fdbVerified === true;
 
   let factorsHtml = '';
   if (e.factors && e.factors.length && e.factors[0] !== '1') {
-    // Show all factors except exact cofactor match or clearly huge legacy composites (>50000d)
-    const primeFactors = e.factors.filter(f => {
-      if (e.cofactor && f === e.cofactor) return false; // exact cofactor match
-      if (f.length > 50000) return false;               // legacy huge composite
-      return true;
-    }).sort((a, b) => {
+    // Show all factors except the cofactor itself
+    const primeFactors = e.factors.filter(f => !(e.cofactor && f === e.cofactor)).sort((a, b) => {
       // Numeric ascending (low → high) — plain string sort would put "9" after
       // "18406..." since it compares character by character, not by value.
       try {
@@ -14074,7 +13558,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // each bound this plan meets, fetched once — the odds of a P±1 run or an ECM curve.
   // Fetched once because a plan values up to five runs three times over; asked of
   // the memos each time, it cost 2.5× the planning time of the plans before.
-  const W = levels.map(d => pFactorExistsCalibrated(d, digits, provenDigits));
+  const W = levels.map(d => pFactorExists(d, digits, provenDigits));
   const _odds = new Map();
   const pmOdds = (b, method) => {             // pm1Probability at bounds b, per level
     const key = method + b.b1 + '|' + b.b2;
@@ -14953,12 +14437,8 @@ function buildECMSection(n, e) {
         sumRow('Total', 'All runs combined: if a factor of this size exists, the chance your runs have already found it',
           perLevel(r => `<td style="font-size:10px;font-weight:600;color:${ink(r.have)};${shade(r.have)}">${fmtPct(r.have)}</td>`, true),
           totalCpu > 0 ? fmtCpuTime(totalCpu) : '', true),
-        // Measured and model-only estimates LOOK different, so the row does not read
-        // with one confidence it has not earned.
         sumRow('Exists', 'How likely a number this size has a factor of this size at all',
-          perLevel(r => r.calibrated
-            ? `<td style="font-size:10px" title="Measured from ${r.calibFinds.toLocaleString()} finds at this level. The model was multiplied by ${r.calibRatio.toFixed(2)} (95% interval ${r.calibLo.toFixed(2)}–${r.calibHi.toFixed(2)}).">${fmtPct(r.pe)}</td>`
-            : `<td style="font-size:10px;color:var(--text-muted);font-style:italic" title="Model estimate, not yet calibrated: ${r.calibVerdict}. Needs ${YIELD_CALIB_MIN_FINDS} finds at this level.">${fmtPct(r.pe)}</td>`)),
+          perLevel(r => `<td style="font-size:10px" title="Mertens' theorem: ln((d+5)/d), the expected count of prime factors of d to d+5 digits${r.pe === 0 ? ' — none: the sieve has proven this size empty, or the cofactor is smaller' : ''}">${fmtPct(r.pe)}</td>`)),
         sumRow('Found', 'Total and Exists together: the chance you have actually found a factor of this size',
           perLevel(r => `<td style="font-size:10px;color:${r.pe * r.have > 0.1 ? 'var(--green)' : r.pe * r.have > 0.02 ? 'var(--yellow)' : 'var(--text-dim)'}">${fmtPct(r.pe * r.have)}</td>`)),
         sumRow('To 63%', 'CPU time to bring this level to 63% — one expected find, if the factor exists',
@@ -17017,11 +16497,8 @@ function computeCostToFinish(entry, digits, attempts) {
     const nLo = need(COST_TARGET_LO), nHi = need(COST_TARGET_HI);
     const cLo = nLo > 0 ? estimateCpuSeconds('ECM', b1, null, nLo, digits) : 0;
     const cHi = nHi > 0 ? estimateCpuSeconds('ECM', b1, null, nHi, digits) : 0;
-    let pe = 0, calib = null;
-    try {
-      pe = pFactorExistsCalibrated(d, digits, provenDigits);
-      calib = yieldCalibFor(d);
-    } catch(e) { logSwallowed('costToFinish/exists', e); }
+    let pe = 0;
+    try { pe = pFactorExists(d, digits, provenDigits); } catch(e) { logSwallowed('costToFinish/exists', e); }
     // Expected gain per CPU-hour of actually completing the level — this is what
     // makes the cliff between levels visible.
     // VALUE is the payoff of pushing to the NEXT target not yet reached. Tying it to
@@ -17031,13 +16508,7 @@ function computeCostToFinish(entry, digits, attempts) {
     const nextT = have < COST_TARGET_LO ? COST_TARGET_LO : have < COST_TARGET_HI ? COST_TARGET_HI : null;
     const nextC = nextT === COST_TARGET_LO ? cLo : nextT === COST_TARGET_HI ? cHi : 0;
     const perHr = (nextT && nextC > 0) ? (pe * (nextT - have) * 100) / (nextC / 3600) : null;
-    rows.push({ d, have, b1, nLo, nHi, cLo, cHi, nextC, pe, perHr,
-                // Which estimate this row rests on, and how well pinned it is.
-                calibrated: !!(calib && calib.usable),
-                calibRatio: calib && calib.ratio,
-                calibLo: calib && calib.lo, calibHi: calib && calib.hi,
-                calibFinds: calib ? calib.finds : 0,
-                calibVerdict: calib ? calib.verdict : 'no data' });
+    rows.push({ d, have, b1, nLo, nHi, cLo, cHi, nextC, pe, perHr });
   }
   return rows;
 }
@@ -17108,7 +16579,7 @@ function makeIntegrityClock(sizes, big, quarter) {
         const sol = solve(use);
         if (!sol || !(sol[0] > 0)) continue;
         const c = [0, 0, 0]; use.forEach((u, j) => { c[u] = sol[j]; });
-        if (left(c) >= 0.5 * c[0] * (P[N] - P[i]) && left(c) >= floor) { coef = c; break; }
+        if (left(c) >= 0.5 * c[0] * (P[N] - P[i])) { coef = c; break; }
       }
       coef[0] = Math.min(4, Math.max(0.25, coef[0]));
       return Math.max(0, floor, left(coef));
@@ -17547,9 +17018,6 @@ function downloadEntry(n, loaded) {
   const e = entryByN(n);
   if (!e) return;
   const sign = e.sign === -1 ? '-' : '+';
-  const fdbEntry = e.cofactor && fdbCache[e.cofactor]
-    ? `FactorDB (cofactor): ${fdbStatusLabel(fdbCache[e.cofactor].status)} [${new Date(fdbCache[e.cofactor].timestamp).toISOString()}]`
-    : '';
   const lines = [
     `Euler Number E(${n})`, '='.repeat(40),
     `Sign: ${sign}1`, `Status: ${e.status}`, '',
@@ -17557,7 +17025,7 @@ function downloadEntry(n, loaded) {
     `Known Factors: ${e.factors&&e.factors.length ? [...e.factors].sort((a,b)=>{try{const av=parseFactorExpr(a).value,bv=parseFactorExpr(b).value;return av<bv?-1:av>bv?1:0;}catch{return String(a).length-String(b).length;}}).join(' * ') : 'none'}`,
     e.cofactor ? `Cofactor: ${e.cofactor}` : '',
     ...entryDownloadExtras(n, e),
-    fdbEntry, e.note ? `Note: ${e.note}` : '', '',
+    e.note ? `Note: ${e.note}` : '', '',
     `Generated by Euler Factorization Database`,
   ].filter(l => l !== undefined);
   const blob = new Blob([lines.join('\n')], { type:'text/plain' });
@@ -18459,16 +17927,7 @@ setTimeout(async () => {
   try {
     try { migrateMislabeledEcm(); } catch(e) { logSwallowed('migrate/mislabeledEcm', e); }  // one-time P±1→ECM relabel fix
     fdbCache    = loadFDBCache();
-    try { migrateRedundantComposites(); } catch(e) { logSwallowed('migrate/redundantComposites', e); }  // one-time composite-vs-its-own-primes cleanup (needs fdbCache loaded)
-    try { migrateSigmaHashes(); } catch(e) { logSwallowed('migrate/sigmaHashes', e); }  // one-time raw-sigma→hash compaction (storage size fix)
     try { repairCompositeRecords(); } catch(e) { logSwallowed('repair/compositeRecords', e); }  // C holding factors is CF — every start
-    // The seed-import feature was one-time-only and has been removed now that both
-    // seeds are in. Its tracking key would otherwise linger indefinitely; the flag
-    // it maintained (_seedAddedNew) was written and cleared but never actually
-    // read, so nothing depended on it.
-    try { localStorage.removeItem('eulerFDB_seedNew_v1'); } catch(e) { logSwallowed('cleanup/seedNewKey', e); }
-    // The NEW category is gone; so is what it kept.
-    try { localStorage.removeItem('eulerFDB_newSince_v1'); } catch(e) { logSwallowed('cleanup/newSinceKey', e); }
     allEntries  = buildEntries();
     // Step 1's premature render (before eulerValues had loaded) computed and
     // permanently cached "no recommendation" / "no CPU total" for every entry that
@@ -18480,11 +17939,6 @@ setTimeout(async () => {
     invalidateCpuTotal();
     applyFdbUnknownSet();              // restore the 'FactorDB had nothing' flag from its own set
     replayFDBCache();
-    // The two migrations that work on ENTRIES run here, on entries rebuilt from the
-    // pulled records. Run before the rebuild they saw the first render's entries —
-    // from before the pull — and wrote those stale factor lists over the records.
-    try { migrateFalseFdbUnknown(); } catch(e) { logSwallowed('migrate/falseUnknown', e); }  // one-time: marks written by network failures, not by FactorDB
-    try { migrateBogusCofactorFactors(); } catch(e) { logSwallowed('migrate/bogusCofactor', e); }  // undo the CF cofactor-as-prime bug
     // Ensure no fully-factored entry is stuck as 'attempted' (index cache by n once)
     const cacheByN = new Map();
     for (const c of Object.values(fdbCache)) { if (c && c.n != null) cacheByN.set(c.n, c); }
@@ -18513,15 +17967,11 @@ setTimeout(async () => {
   }
 
   setStatus('');
-  // One-time cleanup: re-save changelog without large strings (trims old stored data)
-  try { saveChangelog(loadChangelog()); } catch(e) { console.warn('changelog re-save failed:', e.message); }
   // Loading/replaying data during init is not an unsaved user change — start clean.
   markClean();
   restorePending();                                    // changed before a reload, not yet pushed
   if (hasDeletionsPending()) markDirty('deletions');   // deleted before a reload, not yet pushed
   requestPersistentStorage();
-  scheduleYieldCalibWarm.enabled = true;
-  scheduleYieldCalibWarm(500);   // build the yield calibration now, while you look at the grid
 }, 0);
 </script>
 </body>
