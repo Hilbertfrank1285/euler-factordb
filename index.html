@@ -3721,7 +3721,7 @@ const PM1_LEVEL_TARGET = 0.63;
 function pm1ToDigits(b1, b2, method) {
   const b1n = parseB1(b1);
   if (!b1n || b1n <= 1) return null;
-  const b2n = b2 ? parseB1(b2) : (typeof pm1DefaultB2 === 'function' ? pm1DefaultB2(b1n) : null);
+  const b2n = b2 ? parseB1(b2) : (typeof pmDefaultB2 === 'function' ? pmDefaultB2(method || 'P-1', b1n) : null);
   const m = method || 'P-1';
   // The same threshold for both methods: a P+1 run's figure is its full chance of a
   // find (random seed: p+1 or p−1, see _pm1ProbabilityRaw), as GMP-ECM reports it.
@@ -3902,9 +3902,9 @@ function b1ToDigits(b1str) {
 // Probability of finding a d-digit factor with `curves` curves under GMP-ECM's
 // -I (incremental B1) mode, where curve i uses B1_i = B1_0 * exp(i / I_val).
 // Each curve contributes 1/C_opt(d) scaled by its own B1 efficiency for target d.
-function ecmProbabilityWithI(d, b1_0, curves, I_val) {
-  if (!I_val || I_val <= 0 || curves <= 1) return ecmProbability(d, curves, b1_0);
-  const Copt = ecmOptimalCurves(d);
+function ecmProbabilityWithI(d, b1_0, curves, I_val, big) {
+  if (!I_val || I_val <= 0 || curves <= 1) return ecmProbability(d, curves, b1_0, big);
+  const Copt = ecmOptimalCurves(d, big);
   // Sum effective-curve contribution across the varying B1 schedule.
   // Sample to keep it fast for large curve counts, then scale.
   const sampleN = Math.min(curves, 500);
@@ -3914,7 +3914,7 @@ function ecmProbabilityWithI(d, b1_0, curves, I_val) {
   for (let i = 0; i < sampleN; i++) {
     const idx  = Math.floor(i * curves / sampleN);
     const b1_i = b1_0 * Math.exp(idx / I_val);
-    const q = Math.min(1, ecmB1Efficiency(d, b1_i) / Copt);
+    const q = Math.min(1, ecmB1Efficiency(d, b1_i, big) / Copt);
     if (q >= 1) return 1;
     logMiss += Math.log1p(-q);
   }
@@ -3942,48 +3942,36 @@ const ECM_TABLE = [
   // the two lower levels (t15: 2,420; t10: 532) extends this table's OWN trend
   // (ecmTableB1) instead of importing a foreign, inconsistent data point, and the
   // chance of a find there is GMP-ECM's own formula (ecmCurveProbBelowTable).
-  { d: 20, B1: 11e3,  curves: 74,    B2: 1.9e6  },
-  { d: 25, B1: 5e4,   curves: 214,   B2: 1.3e7  },
-  { d: 30, B1: 25e4,  curves: 430,   B2: 1.3e8  },
-  { d: 35, B1: 1e6,   curves: 904,   B2: 1.0e9  },
-  { d: 40, B1: 3e6,   curves: 2350,  B2: 5.7e9  },
-  { d: 45, B1: 11e6,  curves: 4480,  B2: 3.5e10 },
-  { d: 50, B1: 43e6,  curves: 7553,  B2: 2.4e11 },
-  { d: 55, B1: 11e7,  curves: 17769, B2: 7.8e11 },
-  { d: 60, B1: 26e7,  curves: 42017, B2: 3.2e12 },
-  { d: 65, B1: 85e7,  curves: 69408, B2: 1.6e13 },
+  // `curves` is the README's count, `big` GMP-ECM 7's own for a number over 2^1920.
+  // The README's table turned out (23 Dec 2026) to be GMP-ECM's figures for a number UNDER
+  // 2^1920 — 578 digits — where stage 2 is done with its number-theoretic transform: its
+  // own formula at the stage 2 it takes there gives 74.2, 214.0, 429.8, 910.1, 2350.8, and
+  // `ecm -v` prints 4,482 for the next. On a larger number it takes another stage 2
+  // (another B2 — ECM_RUN_B2 — and at 1M another polynomial), and its own figures are
+  // these: what `ecm -v` prints on a 999-digit number from 35 digits up; below that its
+  // function ecmprob with that run's B2, polynomial and blocks (76.25, 203.90, 400.61 —
+  // at 11,000 with the stretch under 20,000 put right; as shipped it says 88).
+  // Real curves run with the larger numbers' stage 2 at B1 = 50,000 found 1.05 +- 0.03 of
+  // what the `big` count gives and 1.09 +- 0.03 of what the README's does; over nine
+  // bounds from 250 to 1M they are within 5% of the page at every one but 532 (12%).
+  // All but 58 of the 16,764 entries are larger numbers. The owner, the same day: "if the README is based on a
+  // different B2 than GMP-ECM 7 uses, then GMP-ECM".
+  { d: 20, B1: 11e3,  curves: 74,    big: 76    },
+  { d: 25, B1: 5e4,   curves: 214,   big: 204   },
+  { d: 30, B1: 25e4,  curves: 430,   big: 401   },
+  { d: 35, B1: 1e6,   curves: 904,   big: 957   },
+  { d: 40, B1: 3e6,   curves: 2350,  big: 2462  },
+  { d: 45, B1: 11e6,  curves: 4480,  big: 4630  },
+  { d: 50, B1: 43e6,  curves: 7553,  big: 7840  },
+  { d: 55, B1: 11e7,  curves: 17769, big: 17462 },
+  { d: 60, B1: 26e7,  curves: 42017, big: 42206 },
+  { d: 65, B1: 85e7,  curves: 69408, big: 69541 },
 ];
 
-// Default B2 GMP-ECM picks for a given B1 when B2 isn't given explicitly — this
-// differs meaningfully by method (ECM vs P-1 vs P+1), confirmed both by GMP-ECM's
-// own docs ("the default B2 might differ between ECM, P-1, and P+1") and directly:
-// a real P-1 run at B1=110,000,000 had an actual B2 of 4,537,600,561,228 — about
-// 5.8x LARGER than ECM_TABLE's own verified default B2 at that same B1 (7.8e11).
-// For ECM: log-log interpolated/extrapolated from ECM_TABLE's own verified B2
-// column (same table Zimmermann publishes B1/curves from) — same technique
-// ecmTableB1 already uses for B1 itself.
-function ecmDefaultB2(b1) {
-  const T = ECM_TABLE;
-  const lx = T.map(t => Math.log(t.B1)), ly = T.map(t => Math.log(t.B2));
-  const lb1 = Math.log(Math.max(b1, 2));
-  if (lb1 <= lx[0]) {
-    const s = (ly[1]-ly[0])/(lx[1]-lx[0]);
-    return Math.exp(ly[0] + s*(lb1-lx[0]));
-  }
-  if (lb1 >= lx[lx.length-1]) {
-    const n = lx.length;
-    const s = (ly[n-1]-ly[n-2])/(lx[n-1]-lx[n-2]);
-    return Math.exp(ly[n-1] + s*(lb1-lx[n-1]));
-  }
-  for (let i = 0; i < lx.length-1; i++) {
-    if (lb1 >= lx[i] && lb1 <= lx[i+1]) {
-      const f = (lb1-lx[i])/(lx[i+1]-lx[i]);
-      return Math.exp(ly[i] + f*(ly[i+1]-ly[i]));
-    }
-  }
-  return b1 * 100; // unreachable fallback
-}
-
+// The B2 of an ECM curve is GMP-ECM's own, by the kind of number: ecmClassB2, with the
+// time model (ECM_RUN_B2). The README's B2 column (1.9e6, 1.3e7, 1.3e8 ...) is the first
+// column of that table, rounded.
+//
 // For P-1/P+1: no equivalent published table exists, so this is anchored to the
 // one verified real data point available (the P-1 run above) via a power-law fit
 // consistent in FORM with GMP-ECM's own source-code comment describing a
@@ -4010,31 +3998,31 @@ function ecmDefaultB2(b1) {
 function pm1DefaultB2(b1) { return 0.1072 * Math.pow(b1, 1.7103); }
 
 // ECM_TABLE's expected curves for a d-digit factor at the level's own B1 (log-space
-// interpolation). The table is GMP-ECM's own estimate; see ecmCurveProb for how it
-// was checked against real runs.
-function ecmTableCurves(d) {
-  const T = ECM_TABLE;
+// interpolation) — the README's for a number under 2^1920, GMP-ECM 7's own for a larger
+// one (`big`). See ecmCurveProb for how they were checked against real runs.
+function ecmTableCurves(d, big) {
+  const T = ECM_TABLE, col = big ? 'big' : 'curves';
   if (d <= T[0].d) {
     // Below the table's first row: its 20-to-25 trend, carried downward. Only the row
     // itself (d = 20) is still asked for here — the probability of a smaller factor is
     // GMP-ECM's formula now (ecmCurveProbBelowTable), not this.
     const a = T[0], b = T[1];
-    const slope = (Math.log(b.curves) - Math.log(a.curves)) / (b.d - a.d);
-    return Math.max(1, Math.exp(Math.log(a.curves) + slope * (d - a.d)));
+    const slope = (Math.log(b[col]) - Math.log(a[col])) / (b.d - a.d);
+    return Math.max(1, Math.exp(Math.log(a[col]) + slope * (d - a.d)));
   }
   if (d >= T[T.length - 1].d) {
     const a = T[T.length - 2], b = T[T.length - 1];
-    const slope = (Math.log(b.curves) - Math.log(a.curves)) / (b.d - a.d);
-    return Math.exp(Math.log(b.curves) + slope * (d - b.d));
+    const slope = (Math.log(b[col]) - Math.log(a[col])) / (b.d - a.d);
+    return Math.exp(Math.log(b[col]) + slope * (d - b.d));
   }
   for (let i = 0; i < T.length - 1; i++) {
     const a = T[i], b = T[i + 1];
     if (d >= a.d && d <= b.d) {
       const t = (d - a.d) / (b.d - a.d);
-      return Math.exp(Math.log(a.curves) * (1 - t) + Math.log(b.curves) * t);
+      return Math.exp(Math.log(a[col]) * (1 - t) + Math.log(b[col]) * t);
     }
   }
-  return T[T.length - 1].curves;
+  return T[T.length - 1][col];
 }
 
 // Optimal B1 for a d-digit factor (interpolated from the same table).
@@ -4072,8 +4060,8 @@ function ecmTableB1(d) {
 // drops. Modelled via Dickman ρ ratio: ρ(ln p / ln B1) / ρ(ln p / ln B1_opt).
 // Memo for ecmB1Efficiency, keyed on the EXACT (d, B1) pair.
 //
-// ecmB1Efficiency is a pure function of those two numbers and calls dickmanRho
-// twice, which on a cold cache rebuilds the whole rho curve from 0. The export
+// ecmB1Efficiency is a pure function of those two numbers and calls GMP-ECM's own
+// probability function twice. The export
 // evaluates it for every level of every entry — ~17,000 times per 200 entries —
 // but the distinct (d, B1) pairs are few: ladder levels times standard B1 values.
 // Caching them is where the export's time actually goes.
@@ -4085,11 +4073,13 @@ function ecmTableB1(d) {
 const _b1EffMemo = new Map();
 const B1EFF_MEMO_MAX = 200000;
 
-// The chance that ONE curve at B1 (GMP-ECM's default B2) finds a d-digit factor.
+// The chance that ONE curve at B1 finds a d-digit factor — on a number over 2^1920 (big)
+// or under it, with its stage 2 to B2 (GMP-ECM's default for that number when none is
+// given).
 //
-// ECM_TABLE (GMP-ECM's own expected-curve counts) at every size, with the B1 ratio of
-// the stage-1 + stage-2 model (K = 22.7, fitted to GMP-ECM's tables: within ±3% of its
-// own cross-B1 ratios).
+// ECM_TABLE (GMP-ECM's own expected-curve counts, for that kind of number) at every size
+// from 20 digits, with the ratio between one run and another from GMP-ECM's own formula
+// (gmpEcmProb; see _ecmB1EfficiencyRaw).
 //
 // Until 8 December 2026 the sizes up to 30 digits used a separate
 // "measured" model instead (K = 6.3, factor 1.14), which put a full 20-digit level at
@@ -4114,27 +4104,38 @@ const B1EFF_MEMO_MAX = 200000;
 // ecm-measured-find-rates). The size given to this function is always the table's.
 // Under the table's first row (20 digits) the answer is GMP-ECM's own formula — see
 // ecmCurveProbBelowTable.
-// Memoised on (d, B1): the planner evaluates it for every entry and level.
-function ecmCurveProb(d, B1) {
+//
+// Two more things decide a curve's chance, since 23 Dec 2026, and both are the run's:
+//   big — whether the number is over 2^1920 (ecmBigNumber). GMP-ECM takes another stage 2
+//         there, and its own curve counts for it are ECM_TABLE's `big` column; under it
+//         they are the README's.
+//   B2  — the range stage 2 covered, where the log has it (ecmRunStage2). Left out, it is
+//         GMP-ECM's default for that kind of number (ecmClassB2), which is what a planned
+//         run will get.
+// A default run at a level's own B1 is exactly the table's count, in either column.
+// Memoised on all four: the planner evaluates it for every entry and level.
+function ecmCurveProb(d, B1, big, B2) {
   if (!(d > 0) || !B1 || B1 <= 1) return 0;
-  const key = d + '|' + B1;
+  big = !!big;
+  const key = d + '|' + B1 + (big ? '|L|' : '|S|') + (B2 > 0 ? B2 : 0);
   const hit = _b1EffMemo.get(key);
   if (hit !== undefined) return hit;
-  const v = d < ECM_TABLE[0].d ? ecmCurveProbBelowTable(d, B1)
-                               : Math.min(_ecmB1EfficiencyRaw(d, B1) / ecmTableCurves(d), 1);
+  const b2 = B2 > 0 ? B2 : ecmClassB2(B1, big);
+  const v = d < ECM_TABLE[0].d ? ecmCurveProbBelowTable(d, B1, big, b2)
+                               : Math.min(_ecmB1EfficiencyRaw(d, B1, big, b2) / ecmTableCurves(d, big), 1);
   if (_b1EffMemo.size >= B1EFF_MEMO_MAX) _b1EffMemo.clear();
   _b1EffMemo.set(key, v);
   return v;
 }
 // Expected curves to find a d-digit factor at the level's own B1 — 1 / ecmCurveProb.
-function ecmOptimalCurves(d) {
-  const p = ecmCurveProb(d, ecmTableB1(d));
-  return p > 0 ? 1 / p : ecmTableCurves(d);
+function ecmOptimalCurves(d, big) {
+  const p = ecmCurveProb(d, ecmTableB1(d), big);
+  return p > 0 ? 1 / p : ecmTableCurves(d, big);
 }
 // One curve at B1 against one at the level's own B1 (the I-schedule path uses it).
-function ecmB1Efficiency(d, B1) {
+function ecmB1Efficiency(d, B1, big) {
   if (!B1 || B1 <= 1) return 1;
-  return ecmCurveProb(d, B1) * ecmOptimalCurves(d);
+  return ecmCurveProb(d, B1, big) * ecmOptimalCurves(d, big);
 }
 
 // How much ONE curve at B1 is worth, against a d-digit target, relative to a curve at
@@ -4145,17 +4146,22 @@ function ecmB1Efficiency(d, B1) {
 // better". Both wrong, and the cap badly: GMP-ECM puts a 35-digit factor at 55 curves
 // of B1=43M against 904 of B1=1M — each big curve is worth 16, and was counted as 1. A
 // smaller B1 was undercounted too (B1=1M at 50 digits: 2.6M curves claimed, 1.3M
-// real), because stage 2 was left out. Now the same stage-1 + stage-2 model as P±1,
-// on the group order's effective size, with GMP-ECM's default B2 for each B1. Checked
-// against GMP-ECM's own curve counts: the ratio is within ±3% across the whole table.
-function _ecmB1EfficiencyRaw(d, B1) {
+// real), because stage 2 was left out.
+// It is GMP-ECM's own ratio now (gmpEcmProb, its ecmprob ported), where it used to be a
+// model of this page's with the smoothness fitted: that ran up to 26% high at B1 = 11,000,
+// the one standard bound under GMP-ECM's sum-over-primes threshold of 20,000. The curve
+// COUNTS stay ECM_TABLE's — only the ratio between two runs comes from here: this one
+// (B1, with its stage 2 to B2) against the level's own B1 at GMP-ECM's default B2 for
+// that kind of number. For that run itself it is exactly 1, so the table still anchors
+// every level.
+function _ecmB1EfficiencyRaw(d, B1, big, B2) {
   if (!B1 || B1 <= 1) return 1;
   const B1opt = ecmTableB1(d);
-  if (Math.abs(B1 - B1opt) < 1) return 1;
-  const lnN  = d * Math.log(10) - Math.log(ECM_SMOOTHNESS);
-  const p    = semiSmoothProb(lnN, B1, ecmDefaultB2(B1));
-  const pOpt = semiSmoothProb(lnN, B1opt, ecmDefaultB2(B1opt));
-  if (!(pOpt > 0)) return 1;      // beyond the ρ table (10^15+ curves): no ratio to take
+  const b2 = B2 > 0 ? B2 : ecmClassB2(B1, big);
+  if (Math.abs(B1 - B1opt) < 1 && b2 === ecmClassB2(B1, big)) return 1;
+  const p    = gmpEcmProb(B1, b2, d);
+  const pOpt = gmpEcmProb(B1opt, ecmClassB2(B1opt, big), d);
+  if (!(pOpt > 0)) return 1;      // past the ρ table (10^15+ curves): no ratio to take
   return p / pOpt;                 // a curve at a bigger B1 IS worth more
 }
 
@@ -4173,15 +4179,19 @@ function _ecmB1EfficiencyRaw(d, B1) {
 //     this size);
 //   · stage 1: the "local" Dickman rho of Kruppa's thesis, eq. (5.6);
 //   · stage 2: for B1 under 20,000 the exact sum over the primes up to 20,000
-//     (eq. 5.10), then the integral dickmanmu.
+//     (eq. 5.10), then the integral — taken here over the primes it is meant for,
+//     which rho.c does not do (23 Dec 2026; see gmpEcmProb). With that, a curve at
+//     B1 = 11,000 finds a 15-digit factor 1 time in 6.5, not 7.1: 24 primes spread in
+//     log across the 15-digit range, 3,600 real curves, gave 1 in 6.4.
 // What is left out is the Brent-Suyama extension, which needs stage-2 internals this
 // page does not have: it adds 0.5% to 5% under 20 digits (GMP-ECM's "-power 1" column
 // against its "default poly" one), so leaving it out errs on the cautious side.
 // B2 is GMP-ECM's default for the B1 (ecmDefaultB2). A "d-digit" factor is a prime of
 // 10^(d-0.5), as everywhere in GMP-ECM's table.
 //
-// Checked against the original, compiled from GMP-ECM's source: the same to nine
-// digits over B1 = 100 … 1e9 and 6 … 25 digits (tests.js holds a sample).
+// Checked against the original, compiled from GMP-ECM's source: with rho.c's own
+// stretch for that integral (`asShipped`) the same to nine digits over B1 = 100 … 1e9
+// and 6 … 25 digits (tests.js holds a sample).
 const GMPECM_INVH = 256;                        // rho is tabulated every 1/256...
 const GMPECM_TABLEMAX = 10;                     // ...up to 10
 const GMPECM_EXTRA_SMOOTHNESS = 3.134;          // ECM_EXTRA_SMOOTHNESS in rho.c
@@ -4260,19 +4270,67 @@ function _gmpEcmDickmanMu(alpha, beta, x) {
   sum += (alpha - 1 - b) * 0.5 * (_gmpEcmDickmanLocal(alpha - 1, x) + _gmpEcmDickmanLocalI(bi, x) / (alpha - b));
   return sum;
 }
-// GMP-ECM's ecmprob(B1, B2, N) for N = 10^(digits-0.5), without Brent-Suyama (S = 1).
-function gmpEcmProb(B1, B2, digits) {
+// The integral of rho(alpha − t)/t for t from t0 to t1 (1 <= t0 < t1): what dickmanmu
+// above takes from 1, taken from t0 — the same trapezoids on the 1/256 grid of the rho
+// table, with the part-cells at the two ends. (A difference of two dickmanmu would do,
+// except that dickmanmu needs a grid point inside its range, and from 1 to t0 there is
+// none when B1 is within 4% of 20,000: it then returns two cells too many.)
+function _gmpEcmDickmanMuRange(alpha, t0, t1, x) {
+  const invh = GMPECM_INVH, h = 1 / invh;
+  const lo = alpha - t1, hi = alpha - t0;                 // u = alpha − t, rising from lo to hi
+  if (!(hi > lo)) return 0;
+  const f = (u) => _gmpEcmDickmanLocal(u, x) / (alpha - u), fi = (i) => _gmpEcmDickmanLocalI(i, x) / (alpha - i * h);
+  const i0 = Math.ceil(lo * invh), i1 = Math.floor(hi * invh);       // past the table's end rho is 0, by the two functions above
+  if (i0 > i1) return (hi - lo) * 0.5 * (f(lo) + f(hi));  // no grid point inside: one trapezoid
+  let sum = 0;
+  for (let i = i0; i < i1; i++) sum += 0.5 * h * (fi(i) + fi(i + 1));
+  sum += (i0 * h - lo) * 0.5 * (f(lo) + fi(i0));
+  sum += (hi - i1 * h) * 0.5 * (fi(i1) + f(hi));
+  return sum;
+}
+// GMP-ECM's prob(B1, B2, N, delta) for N = 10^(digits-0.5), without Brent-Suyama (S = 1).
+// `delta` is rho.c's own: the number behaves like a random one exp(delta) times smaller.
+// GMP-ECM calls this same function for every method, changing only delta — ecmprob() with
+// ECM_EXTRA_SMOOTHNESS for a curve's group order, pm1prob() with GMPECM_PM1_SMOOTHNESS for
+// p∓1 (rho.c, and pm1.c/pp1.c both print from pm1prob).
+//
+// ONE PLACE WHERE THIS IS NOT GMP-ECM'S FUNCTION (23 Dec 2026). Stage 2 adds, for every
+// prime q in (B1, B2], the chance that the rest of the number is B1-smooth:
+// rho((ln N − ln q) / ln B1) / q. Up to 20,000 rho.c adds these prime by prime; past
+// 20,000 it takes the integral instead, which in the unit everything else here is in —
+// t = ln q / ln B1 — runs from ln 20,000 / ln B1 to ln B2 / ln B1. rho.c runs it from 1
+// to ln B2 / ln 20,000: the right range only when B1 IS 20,000. For a B1 under 20,000
+// with a B2 over it, that counts the primes from B1 to about B1^(ln B2 / ln 20,000) a
+// second time in place of the ones from 20,000 to B2, and comes out low — by a seventh
+// at 11,000, by a quarter to a third at 2,420. How it was found, and what says the range
+// below is the right one (none of it this page's own arithmetic):
+//   · GMP-ECM's README gives 74 curves for 20 digits at B1 = 11,000, B2 = 1.9e6. The
+//     library as shipped (7.0.7, and this function with `asShipped`) gives 85.8 — the 86
+//     that `ecm -v` prints. With the range put right: 73.9.
+//   · P-1 can be checked exactly: factor p−1 for 20,000 random primes of a size and
+//     count the ones a run with (B1, B2) finds. At B1 = 2,420, B2 = 257,260 the count
+//     is 1.17 times the shipped formula's figure at 11 digits and 1.5 times at 17 and
+//     18; put right, 0.94 to 1.04 times (the noise of the count). At B1 = 50,000, where
+//     the two are the same function, 0.95 to 1.07.
+//   · 247,200 real ECM curves at B1 = 2,420 on numbers with a planted factor of 15 to 21
+//     digits found 33-58% more than this page said; now 2% fewer to 12% more.
+//   · The owner's own history: on the 10,501 largest entries the 26 curves at 2,420
+//     found 1,439 factors of 15 to 20 digits where the shipped formula expects 1,153,
+//     and this one 1,397.
+// B1 from 20,000 up, or B2 no more than 20,000: nothing changes, to the last digit.
+// `asShipped` gives rho.c's range back; only tests.js passes it, to show that the rest
+// of this is GMP-ECM's function to twelve digits and this the one difference.
+function gmpEcmProb(B1, B2, digits, delta, asShipped) {
   if (!(B1 >= 2) || !(digits > 0)) return 0;
   _gmpEcmInit();
-  const lnEff = (digits - 0.5) * Math.LN10 - GMPECM_EXTRA_SMOOTHNESS;        // ln(N / exp(delta))
+  const lnEff = (digits - 0.5) * Math.LN10 - (delta === undefined ? GMPECM_EXTRA_SMOOTHNESS : delta);
   if (!(lnEff > 0)) return 1;
   if (lnEff <= Math.log(B1)) return 1;
   const effN = Math.exp(lnEff);
-  const alpha = lnEff / Math.log(B1);
+  const logB1 = Math.log(B1), alpha = lnEff / logB1;
   const stage1 = _gmpEcmDickmanLocal(alpha, effN);
   let stage2 = 0;
   if (B2 > B1) {
-    let beta;
     if (B1 < GMPECM_SUMTHRESH) {
       // the exact sum over the primes in (B1, min(B2, 20000)] — GMP-ECM takes both as integers
       const lo = Math.floor(B1), hi = Math.floor(Math.min(B2, GMPECM_SUMTHRESH)), invLogB1 = 1 / Math.log(lo);
@@ -4281,9 +4339,15 @@ function gmpEcmProb(B1, B2, digits) {
         if (q > hi) break;
         stage2 += _gmpEcmDickmanLocal((lnEff - Math.log(q)) * invLogB1, effN / q) / q;
       }
-      beta = Math.log(B2) / Math.log(Math.min(B2, GMPECM_SUMTHRESH));
-    } else beta = Math.log(B2) / Math.log(B1);
-    if (beta > 1) stage2 += _gmpEcmDickmanMu(alpha, beta, effN);
+      // …and the primes from 20,000 to B2, by the integral
+      if (B2 > GMPECM_SUMTHRESH) {
+        if (asShipped) stage2 += _gmpEcmDickmanMu(alpha, Math.log(B2) / Math.log(GMPECM_SUMTHRESH), effN);
+        else stage2 += _gmpEcmDickmanMuRange(alpha, Math.log(GMPECM_SUMTHRESH) / logB1, Math.log(B2) / logB1, effN);
+      }
+    } else {
+      const beta = Math.log(B2) / logB1;
+      if (beta > 1) stage2 += _gmpEcmDickmanMu(alpha, beta, effN);
+    }
   }
   const p = stage1 + stage2;
   return p > 0 ? Math.min(p, 1) : 0;
@@ -4291,15 +4355,16 @@ function gmpEcmProb(B1, B2, digits) {
 // One curve at B1 against a factor of fewer digits than the table's first row.
 // GMP-ECM's formula as it stands up to five digits under the table; over those five
 // digits it is brought up to the table's own value at its first row, so that nothing
-// jumps where the two meet. (They do not quite agree there: at B1 = 11,000 the formula
-// says 86 curves for 20 digits, the table 74 — the table is kept, by decision.)
-function ecmCurveProbBelowTable(d, B1) {
-  const d0 = ECM_TABLE[0].d, B2 = ecmDefaultB2(B1);
+// jumps where the two meet. (Since 23 Dec 2026 they agree there: at B1 = 11,000 the
+// formula says 73.9 curves for 20 digits, the table 74, and this step moves nothing by
+// more than 0.2%. It was written for the 86 the formula gives as GMP-ECM ships it.)
+function ecmCurveProbBelowTable(d, B1, big, B2) {
+  const d0 = ECM_TABLE[0].d;       // (B2 is always handed in: ecmCurveProb has worked it out)
   const f = gmpEcmProb(B1, B2, d);
   const w = Math.max(0, Math.min(1, (d - (d0 - 5)) / 5));
   if (!(w > 0) || !(f > 0)) return f;
   const f0 = gmpEcmProb(B1, B2, d0);
-  const t0 = Math.min(_ecmB1EfficiencyRaw(d0, B1) / ecmTableCurves(d0), 1);
+  const t0 = Math.min(_ecmB1EfficiencyRaw(d0, B1, big, B2) / ecmTableCurves(d0, big), 1);
   if (!(f0 > 0) || !(t0 > 0)) return f;
   return Math.min(1, f * Math.pow(t0 / f0, w));
 }
@@ -4309,7 +4374,7 @@ function ecmCurveProbBelowTable(d, B1) {
 // p is one curve's chance (GMP-ECM's formula, ecmCurveProb); n curves miss with chance
 // (1 − p)^n (ecmMissAll). The 1 − exp(−n·p) this used before is the many-curves form, and
 // it understated short runs badly: one curve could never show more than 63%.
-function ecmProbability(digits, curves, b1) {
+function ecmProbability(digits, curves, b1, big, B2) {
   // An unknown target size is NOT full coverage.
   //
   // rho(0) = 1 is mathematically right for a zero-digit target, and catastrophic
@@ -4322,7 +4387,7 @@ function ecmProbability(digits, curves, b1) {
   // away from silently retiring a slice of the dataset, so the model answers for
   // itself.
   if (!(digits > 0)) return 0;
-  const p = b1 ? ecmCurveProb(digits, b1) : 1 / ecmOptimalCurves(digits);
+  const p = b1 ? ecmCurveProb(digits, b1, big, B2) : 1 / ecmOptimalCurves(digits, big);
   return 1 - ecmMissAll(p, curves);
 }
 
@@ -4346,9 +4411,10 @@ function ecmCurvesForOdds(P, q) {
   return Math.log1p(-P) / Math.log1p(-q);
 }
 
-// Expected curves to reach a given probability (at optimal B1).
-function curvesForProb(digits, prob) {
-  const Copt = ecmOptimalCurves(digits);
+// Expected curves to reach a given probability (at optimal B1), on a number over 2^1920
+// (big) or under it.
+function curvesForProb(digits, prob, big) {
+  const Copt = ecmOptimalCurves(digits, big);
   // (The 1e-9: a chance worked out from n curves must give back n, not n + 1.)
   return Math.ceil(ecmCurvesForOdds(prob, 1 / Copt) - 1e-9);
 }
@@ -4378,96 +4444,12 @@ function fmtCurves(n) {
   return v.toLocaleString();
 }
 
-// Dickman's rho function — the probability that a random integer near x has all
-// prime factors ≤ x^(1/u). Used for P-1/P+1 smoothness probability.
-// Uses the stable recurrence rho(u) = (1/u)∫_{u-1}^{u} rho(t) dt, which avoids the
-// catastrophic cancellation of the "1 - integral" form — now solved ONCE into the
-// table below, which measures 0.2-0.9% against published values from rho(3) to
-// rho(10). (The per-u recompute it replaced was ~1-3%, varying non-smoothly with u;
-// an older piecewise approximation was off by up to 56%.)
-const _dickmanCache = new Map();
-// Dickman's rho, from ONE precomputed table.
-//
-// It used to solve the delay equation on a grid from 0 up to u on EVERY cache miss,
-// keep only the final value, and discard the rest. Computing rho(10.001) and then
-// rho(10.002) each rebuilt the whole curve. pm1Probability's stage-2 integral calls
-// this at 100 arbitrary u per estimate, so a cold export missed constantly:
-// 31.6 ms per entry cold against 3.6 warm, ~5 minutes for 9,865 entries. Memoising
-// the CALLERS did not fix it — the tuples do not repeat enough — because the cost
-// was in the miss itself.
-//
-// The table is also MORE ACCURATE, which was not the goal but is the result.
-// Against a 7.5x-finer reference, worst relative error:
-//
-//                 this table (1/600, M=100)    old per-u recompute
-//     u <= 10          0.6%                         15.5%
-//     u <= 20          1.5%                         49.7%
-//
-// The old function's grid step was u/ceil(u*200), which varies non-smoothly with u,
-// so its output wobbled between neighbouring values. One consistent grid with
-// LOG-space interpolation removes that — linear interpolation of rho itself would
-// be badly wrong in relative terms, since rho falls off roughly like u^-u.
-//
-// Built lazily, once, in ~20 ms. Beyond RHO_UMAX, rho is below 1e-80 and every
-// caller treats it as nothing.
-const RHO_H = 1 / 600, RHO_M = 100, RHO_UMAX = 45;
-let _rhoLog = null;
-
-function _buildRhoTable() {
-  const N = Math.ceil(RHO_UMAX / RHO_H);
-  const rho = new Float64Array(N + 1);
-  const hh = 1 / RHO_M;
-  for (let i = 0; i <= N; i++) {
-    const x = i * RHO_H;
-    if (x <= 1) { rho[i] = 1; continue; }
-    // rho(x) = (1/x) * integral over [x-1, x] of rho(t) dt — trapezoid
-    const a = x - 1;
-    let sum = 0;
-    for (let k = 0; k < RHO_M; k++) {
-      const t0 = a + k * hh, t1 = a + (k + 1) * hh;
-      const r0 = t0 <= 1 ? 1 : (rho[Math.min(Math.floor(t0 / RHO_H), i - 1)] || 0);
-      const r1 = t1 <= 1 ? 1 : (rho[Math.min(Math.floor(t1 / RHO_H), i - 1)] || 0);
-      sum += 0.5 * (r0 + r1) * hh;
-    }
-    rho[i] = sum / x;
-  }
-  _rhoLog = new Float64Array(N + 1);
-  for (let i = 0; i <= N; i++) _rhoLog[i] = Math.log(Math.max(rho[i], 1e-300));
-}
-
-function dickmanRho(u) {
-  if (u <= 1) return 1;
-  if (u <= 2) return 1 - Math.log(u);   // exact on [1,2]
-  if (!_rhoLog) _buildRhoTable();
-  const x = u / RHO_H;
-  const k = Math.floor(x);
-  if (k + 1 >= _rhoLog.length) return 0;   // beyond the table: below 1e-80
-  const f = x - k;
-  return Math.exp(_rhoLog[k] * (1 - f) + _rhoLog[k + 1] * f);
-}
-
-// P-1 / P+1 success probability.
-//   Stage 1: finds p if p∓1 is B1-smooth → ρ(u1), u1 = ln(p)/ln(B1).
-//   Stage 2: also finds p if p∓1 is B1-smooth except ONE prime q in (B1,B2]
-//            (the "semismooth"/large-prime case). Modelled by integrating over
-//            the position of that single larger prime:
-//              ∫_{B1}^{B2} ρ((ln p − ln q)/ln B1) · dq/(q·ln q)
-//            (prime density ~1/ln q; dq/q is the natural log-space measure).
-//   P+1: succeeds when p+1 (rather than p−1) is smooth AND the seed's Jacobi
-//        symbol is −1 mod p (~half of primes). Same smoothness formula × 0.5.
-//        Note: P+1 reaches a DIFFERENT half of primes than P-1, so they're
-//        complementary, not redundant.
 // Memo for pm1Probability, keyed on the EXACT arguments.
 //
-// THIS is where the export's time went. The stage-2 integral below takes 100
-// steps, each calling dickmanRho at a different arbitrary u — so on a cold cache
-// nearly every step is a miss that rebuilds the rho curve from 0. 101 expensive
-// calls per P±1 estimate, and the export makes one per candidate run per entry.
-//
-// Profiling showed 1.13M dickmanRho calls per 200 entries against only ~17k from
-// the ECM path: 97% came from here. An earlier memo on ecmB1Efficiency, chosen
-// because it sat at the top of the profile, gave NO measurable speedup — it was
-// caching the 3%.
+// THIS is where the export's time went, back when the odds here were a model of this
+// page's own: its stage-2 integral took 100 steps, each rebuilding a Dickman ρ curve.
+// GMP-ECM's function (gmpEcmProb) builds its table once and takes ~74 µs a call, so the
+// memo matters less now, but the distinct tuples are few and it costs nothing.
 //
 // Pure in (digits, B1, B2, method), and B1 is snapped to ~10 standard values, so
 // the distinct tuples are few and the hit rate is high. Exact keys, no rounding:
@@ -4485,56 +4467,33 @@ function pm1Probability(digits, B1, B2, method = 'P-1') {
   return v;
 }
 
-// PURE: the chance that a number of natural log lnN is B1-smooth, or B1-smooth but
-// for ONE prime in (B1, B2] — what stage 1 and stage 2 catch. The stage-2 term
-// integrates over the position of that prime: ∫ ρ((lnN − ln q)/ln B1) dq/(q ln q).
-function semiSmoothProb(lnN, B1, B2) {
-  const lnB1 = Math.log(Math.max(B1, 2));
-  let prob = dickmanRho(lnN / lnB1);           // stage 1: fully B1-smooth
-  if (B2 && B2 > B1) {
-    const lnB2  = Math.log(B2);
-    const steps = 100;
-    const dlt   = (lnB2 - lnB1) / steps;
-    let add = 0;
-    for (let i = 0; i < steps; i++) {
-      const lnq   = lnB1 + (i + 0.5) * dlt;     // log of the single large prime q
-      const uRem  = (lnN - lnq) / lnB1;          // remaining cofactor must be B1-smooth
-      if (uRem <= 0) break;
-      add += dickmanRho(uRem) * dlt / lnq;       // prime density ~ 1/ln q
-    }
-    prob += add;
-  }
-  return Math.min(prob, 1);
-}
-
-// The numbers these methods need smooth are SMOOTHER THAN RANDOM. p−1 is always
-// even, and a prime p is ≡ 1 mod q more often than a random number is ≡ 0 mod q
-// (density 1/(q−1), not 1/q); p+1 likewise; and the order of a curve's group, with
-// GMP-ECM's parametrisation, is divisible by 12 and more. Each behaves like a random
-// number K times smaller, and ρ(u) applied to p's full size undercounted every
-// method — P−1 by 13–37%, growing with the factor's size.
+// p−1 is smoother than a random number of the same size: it is always even, and a prime p
+// is ≡ 1 mod q more often than a random number is ≡ 0 mod q (density 1/(q−1), not 1/q).
+// GMP-ECM measures that as Σ_q log q/(q−1)² over the primes — p−1 behaves like a random
+// number exp(1.2269688) = 3.41 times smaller — and prices P-1 and P+1 with the SAME
+// function it prices ECM with, changing only this constant (rho.c: ecmprob() passes
+// ECM_EXTRA_SMOOTHNESS, pm1prob() passes this; pm1.c and pp1.c both print from pm1prob).
 //
-// K was FITTED to GMP-ECM 7.0.5's own estimates (`ecm -v` prints "Probability of
-// finding a factor of n digits" for P±1 and "Expected number of curves" for ECM):
-// all ten of the planner's B1 values × ten factor sizes. With these the model is
-// within ±6% of GMP-ECM at every point for P±1 (B1 ≥ 50,000) and ±10% for ECM;
-// see tests.js, which checks a sample of that table.
-const PM1_SMOOTHNESS = 5.5;      // p−1 behaves like a random number of size p/5.5
-const PP1_SMOOTHNESS = 5.25;     // p+1
-const ECM_SMOOTHNESS = 22.7;     // the group order, GMP-ECM's default parametrisation
+// Until 21 Dec 2026 this page had a model of its own here instead — its own Dickman ρ and
+// its own stage-2 integral, with the smoothness fitted to GMP-ECM's printed tables
+// (P-1 5.5, P+1 5.25, ECM 22.7). Within 4% of GMP-ECM for B1 ≥ 50,000, but 26% high at
+// B1 = 11,000, because GMP-ECM sums over the actual primes below 20,000 where the fitted
+// model integrated. The page already held an exact port of GMP-ECM's function for ECM
+// (gmpEcmProb, matching the original to 12 digits), so P±1 now uses it too: over 120
+// bound/size pairs it reproduces GMP-ECM to 7 digits.
+const GMPECM_PM1_SMOOTHNESS = 1.2269688;        // the `smoothness` of pm1prob() in rho.c
 
 // The chance that ONE run with these bounds finds a d-digit prime factor.
 //
-// For P−1 that is "p−1 is (semi)smooth". A P+1 run is the same figure: GMP-ECM seeds
-// it at random, so half the time it tests p+1 and half the time p−1 — either way a
-// (semi)smooth order is found, and GMP-ECM reports the same probability for both
-// methods. (It used to be halved here, as "only the p+1 half": that is the right
-// figure for a P+1 run AFTER a P−1 run at the same bounds — pmCoverage knows — but
-// 2.5–3× too low for a P+1 run on its own.)
+// For P−1 that is "p−1 is (semi)smooth". A P+1 run is the same figure: GMP-ECM seeds it at
+// random, so the group order is p+1 for about half of primes and p−1 for the other half —
+// either way a (semi)smooth order is found, and p−1 and p+1 are equally likely to be
+// smooth, so GMP-ECM gives both methods the one function. (It used to be halved here, as
+// "only the p+1 half": that is the right figure for a P+1 run AFTER a P−1 run at the same
+// bounds — pmCoverage knows — but 2.5–3× too low for a P+1 run on its own.)
 function _pm1ProbabilityRaw(digits, B1, B2, method = 'P-1') {
   if (!(digits > 0)) return 0;   // see ecmProbability — unknown size is not coverage
-  const K = method === 'P+1' ? PP1_SMOOTHNESS : PM1_SMOOTHNESS;
-  return semiSmoothProb(digits * Math.log(10) - Math.log(K), B1, B2 && B2 > B1 ? B2 : null);
+  return gmpEcmProb(B1, B2, digits, GMPECM_PM1_SMOOTHNESS);   // a B2 at or below B1 is stage 1 alone, inside
 }
 
 // PURE: the chance that the best P−1 run (bounds pm) and the best P+1 run (bounds pp)
@@ -4570,7 +4529,7 @@ function bestPm1Prob(d, pm1Attempts) {
     // No B2 logged: GMP-ECM ran its default stage 2 — what the cost model, the level
     // label (pm1ToDigits) and the planner's own prior all assume. Read as stage 1 only,
     // the run was priced with a stage 2 it was then given no credit for.
-    const b2n = a.b2 ? parseB1(a.b2) : pm1DefaultB2(b1n);
+    const b2n = a.b2 ? parseB1(a.b2) : pmDefaultB2(a.method, b1n);
     const p = pm1Probability(d, b1n, b2n, a.method);
     if (a.method === 'P+1') { if (p > pPlus)  { pPlus  = p; bestPlus  = { b1: b1n, b2: b2n }; } }
     else                    { if (p > pMinus) { pMinus = p; bestMinus = { b1: b1n, b2: b2n }; } }
@@ -4584,16 +4543,28 @@ function bestPm1Prob(d, pm1Attempts) {
 // applies the B1-efficiency penalty — a run at B1=50k has ~0 chance at a 65d
 // factor regardless of curve count. (The old ±3 digit-banding was a cruder
 // approximation that disagreed with the per-attempt rows.)
-function ecmProbForDigit(d, ecmAttempts) {
-  let fail = 1;
+// numDigits is the number's own size: each run is priced as it ran on such a number
+// (ecmRunStage2).
+function ecmProbForDigit(d, ecmAttempts, numDigits) {
+  return ecmRunsProb(d, ecmRunsOf(ecmAttempts, numDigits));
+}
+// PURE: an entry's logged ECM runs as the odds need them — { b1, curves, I, big, B2 }
+// each, those with no bound or no curves left out. Read once per entry: the planner asks
+// about every level, and parsing a run's fields again for each was a tenth of its time.
+function ecmRunsOf(ecmAttempts, numDigits) {
+  const runs = [];
   for (const a of ecmAttempts) {
-    const b1 = parseB1(a.b1);
-    const curves = parseInt(a.curves) || 0;
+    const b1 = parseB1(a.b1), curves = parseInt(a.curves) || 0;
     if (!curves || !b1) continue;
-    const I_val = a.I ? parseFloat(a.I) : 0;
-    const p = I_val > 0 ? ecmProbabilityWithI(d, b1, curves, I_val) : ecmProbability(d, curves, b1);
-    fail *= (1 - p);
+    const s2 = ecmRunStage2(b1, a.b2 ? parseB1(a.b2) : 0, numDigits);
+    runs.push({ b1, curves, I: a.I ? parseFloat(a.I) : 0, big: s2.big, B2: s2.B2 });
   }
+  return runs;
+}
+// PURE: the chance those runs find a d-digit factor (see ecmProbForDigit).
+function ecmRunsProb(d, runs) {
+  let fail = 1;
+  for (const r of runs) fail *= 1 - (r.I > 0 ? ecmProbabilityWithI(d, r.b1, r.curves, r.I, r.big) : ecmProbability(d, r.curves, r.b1, r.big, r.B2));
   return 1 - fail;
 }
 
@@ -4622,6 +4593,115 @@ function pFactorExists(d, totalDigits, provenDigits) {
   const p = Math.log((d + 5) / d);
   return Math.min(Math.max(p, 0), 0.5);
 }
+
+// ── What the planner weighs: bands of factor sizes (22 Dec 2026) ──────────────────────
+// A run is worth the factors it finds that nothing else has: the sum, over every size a
+// factor can still have, of (a factor that size exists) × (it is still unfound) × (this
+// run finds it). Sizes are s = log10(p); a large number's prime factors have density 1/s
+// (Mertens), so [10^a, 10^b] holds ln(b/a) of them on average. The planner cuts the sizes
+// into one band per level and reads each band at BAND_NODES points.
+//
+// Where the bands lie, and why (each rule was a mistake first):
+//  · A band is [10^d, 10^(d+5)] for level d, and the odds are read ACROSS it. Until
+//    22 Dec they were read at the level alone — in GMP-ECM's convention a factor of
+//    10^(d-0.5), outside the band — and as ONE number per level; the average of a product
+//    is not the product of averages, so the points are carried through the plan's state
+//    and averaged only at the end.
+//  · The bands start at the SIEVE DEPTH. The sieve rules out everything below its depth
+//    and nothing above it: sieved to 10^10 (as 17,359 of the entries are), factors from
+//    10^10 to 10^15 are as open as any. The first version of this dropped the 10-digit
+//    level's whole band there (pFactorExists' rule: "level cleared"), which left P-1 at
+//    50k on an 80,000-digit number at 2.80 %/h where it is worth 4.01, and the planner
+//    picking the best run for 92.1% of 2,096 real entries where the code it replaced
+//    managed 94.4%. It had been measured at a depth of 10^9, which no entry has.
+//    So the lowest band runs from the sieve depth up (bandBottom), and a deeper sieve
+//    cuts a band where it stands instead of removing it.
+//  · A band never passes half the number's digits (bandTop): beyond that a factor is the
+//    LARGER of a pair, and finding it is the same event as finding its partner.
+//  · The points are Gauss's, not evenly spaced. A density of 1/s is a FLAT density in
+//    ln(s), so a band's average is a plain average over ln(s), and Gauss's rule takes it
+//    at n points placed and weighted so that any smooth curve up to degree 2n−1 comes out
+//    exact. Six of them are as good as twenty evenly spaced, which is what the first
+//    version read (worst error against the exact integral, on 2,096 real entries / on
+//    made-up extremes — a band 7 digits wide, 100,000 curves at one bound):
+//        20 evenly spaced   0.004% / 0.07%        6 Gauss   0.03% / 0.04%
+//         8 evenly spaced   0.03%  / 0.45%        6 evenly  0.04% / 0.80%
+//    (for the run valued first; a plan's later runs, valued on the state the earlier
+//    ones leave, reach 0.06% on those extremes)
+//    and the work goes with the number of points: twenty took the planning of 200
+//    entries from 51 ms to 220, and the first 200 after a page load from 0.2 s to 2.3;
+//    six, with the P±1 coverage kept across entries (pmCovs), take 78 ms and 0.8 s.
+// Against an exact integral over the same sizes (tests.js, planner-gain-is-the-integral)
+// every run the planner offers, and every later run of a plan, is within 0.1%.
+const BAND_NODES = 6;
+// PURE: Gauss's points and weights for n points on [−1, 1] (Gauss–Legendre: the roots of
+// the Legendre polynomial P_n, found by Newton's iteration from the usual cosine guess,
+// in rising order). Worked out once, here, rather than typed in as twelve 16-digit
+// numbers nobody could check by eye; tests.js checks them against the exact integrals.
+function gaussLegendre(n) {
+  const pn = (z) => {                           // P_n(z) and its derivative
+    let p0 = 1, p1 = z;
+    for (let k = 2; k <= n; k++) { const p2 = ((2 * k - 1) * z * p1 - (k - 1) * p0) / k; p0 = p1; p1 = p2; }
+    return [p1, n * (z * p1 - p0) / (z * z - 1)];
+  };
+  const x = [], w = [];
+  for (let i = 0; i < n; i++) {
+    let z = Math.cos(Math.PI * (n - i - 0.25) / (n + 0.5));
+    for (let it = 0; it < 50; it++) { const [p, dp] = pn(z), dz = p / dp; z -= dz; if (Math.abs(dz) < 1e-15) break; }
+    const dp = pn(z)[1];
+    x.push(z); w.push(2 / ((1 - z * z) * dp * dp));
+  }
+  return { x, w };
+}
+const _BAND_RULE = gaussLegendre(BAND_NODES);
+// One level's odds at one bound are the same for every entry whose bands lie the same, so
+// they are kept here rather than worked out per entry (read through pm1Probability's and
+// ecmCurveProb's own memos for each entry, the planning of 200 entries went from 70 ms
+// to 580, all of it in Map lookups) — and so is the P±1 coverage made from them.
+const _bandOddsMemo = new Map();
+const BAND_MEMO_MAX = 2000;
+// PURE: a key for that store. The bands lie the same for every number of 140 digits or
+// more (the highest band ends at 70) sieved to the usual 10^10 or not at all; any other
+// number or depth gets entries of its own.
+function bandMemoKey(what, b1, b2, digits, provenDigits) {
+  return what + '|' + b1 + '|' + (b2 || 0) + '|' + (digits > 0 && digits < 140 ? digits : 0)
+       + '|' + (provenDigits > 0 && provenDigits !== ECM_MIN_LEVEL ? provenDigits : 0);
+}
+// PURE: where level d's band starts: at 10^d, or at the sieve depth where that is higher.
+// The lowest level reaches down to the sieve depth too, so that no size the sieve has
+// left open is without a band (sieved to 10^9, its band is 10^9 to 10^15).
+function bandBottom(d, provenDigits) {
+  const p = provenDigits > 0 ? provenDigits : 0;
+  if (d <= ECM_MIN_LEVEL) return p > 0 ? p : d;
+  return Math.max(d, p);
+}
+// PURE: where level d's band stops. Normally d+5, so the levels tile the sizes without
+// gaps or overlap; but never past half the number's digits.
+function bandTop(d, totalDigits) {
+  return Math.min(d + 5, totalDigits > 0 ? totalDigits / 2 : d + 5);
+}
+// PURE: the expected number of prime factors in level d's band — ln(top/bottom), by
+// Mertens — and 0 for a band with no room left. (A count: it is not capped at 0.5 as
+// pFactorExists is, since the bands do not overlap; the lowest runs to 0.51 at 10^9.)
+function bandWeight(d, totalDigits, provenDigits) {
+  const lo = bandBottom(d, provenDigits), hi = bandTop(d, totalDigits);
+  return hi > lo ? Math.log(hi / lo) : 0;
+}
+// PURE: the sizes sampled in level d's band, as log10 of the factor, rising: Gauss's
+// points across the band in ln(s).
+function bandSizes(d, totalDigits, provenDigits) {
+  const lo = bandBottom(d, provenDigits), hi = bandTop(d, totalDigits);
+  if (!(hi > lo)) return [];
+  const mid = 0.5 * Math.log(hi * lo), half = 0.5 * Math.log(hi / lo);
+  return _BAND_RULE.x.map(x => Math.exp(mid + half * x));
+}
+// PURE: how much each of those points weighs, summing to 1 — Gauss's weights, the same
+// for every band (the 1/s density is what put the points where they are).
+function bandWeights(d, totalDigits, provenDigits) {
+  return bandWeight(d, totalDigits, provenDigits) > 0 ? _BAND_RULE.w.map(w => w / 2) : [];
+}
+// PURE: `atSize` at every point of level d's band, each asked about a factor of 10^s.
+function bandOdds(atSize, d, totalDigits, provenDigits) { return bandSizes(d, totalDigits, provenDigits).map(atSize); }
 
 function fdbStatusLabel(s) {
   return { FF:'Fully Factored', CF:'Composite (partial)', C:'Composite', U:'Unknown', P:'Prime', PRP:'Probably Prime', UN:'Fully Factored (unit)' }[s] || s;
@@ -7593,14 +7673,16 @@ function ecmRunSteps(isSh, cores, ext, opts) {
 // returns the largest size the run is CONF-confident about, which is the figure the
 // completion maths should use.
 const COMPLETION_CONF = 0.95;
-function confidentlyCleared(curves, b1, conf) {
+// e^gamma, the lift Mertens' third theorem gives a rough number's chance of being prime.
+const EULER_GAMMA_EXP = Math.exp(0.5772156649015329);   // 1.7810724179901979
+function confidentlyCleared(curves, b1, conf, big) {
   const c = (conf === undefined) ? COMPLETION_CONF : conf;
   if (!(curves > 0) || !(b1 > 0)) return 0;
   let best = 0;
-  for (const d of ecmLevels()) if (ecmProbability(d, curves, b1) >= c) best = d;
+  for (const d of ecmLevels()) if (ecmProbability(d, curves, b1, big) >= c) best = d;
   // Between ladder rungs: step up in ones for a tighter figure than the rungs give.
   for (let d = best + 1; d < best + 6; d++) {
-    if (ecmProbability(d, curves, b1) >= c) best = d; else break;
+    if (ecmProbability(d, curves, b1, big) >= c) best = d; else break;
   }
   return best;
 }
@@ -7621,7 +7703,7 @@ function completionOdds(cofactorDigits, factorDigits, clearedDigits) {
   // bins. An earlier guess that the formula OVERSTATED by a factor of a few was
   // wrong in both magnitude and direction.
   const t = Math.max(0, clearedDigits || 0, factorDigits || 0);
-  const naive = 1 / (2.302585 * remaining);      // density for a RANDOM number
+  const naive = 1 / (Math.LN10 * remaining);     // density for a RANDOM number: 1/ln(10^remaining)
   if (!t) return naive;
 
   // `t` is the CONFIDENTLY cleared depth, not the level the run aimed at. ECM is
@@ -7642,12 +7724,14 @@ function completionOdds(cofactorDigits, factorDigits, clearedDigits) {
   if (remaining < 2 * t) return COMPLETION_CONF;
 
   // CONDITIONING. A number known to have no factor below 10^t is far likelier to be
-  // prime than a random one: by Mertens the density of such rough numbers is
-  // e^-gamma / ln B, lifting the naive odds by e^gamma * ln B.
+  // prime than a random one: by Mertens' third theorem the density of such rough numbers
+  // is e^-gamma / ln(10^t), so the naive odds are lifted by e^gamma * t / remaining.
+  // (The constant used to be written out to six places, and the prime density with ln 10
+  // to six as well; both are exact now — they cost nothing and the tests can be tight.)
   //
   // The min() cannot bite — exceeding 1 needs remaining < 1.781t, and below 2t we
   // already returned. Kept so the expression is safe read in isolation.
-  return Math.min(1, 1.781072 * t / remaining);
+  return Math.min(1, EULER_GAMMA_EXP * t / remaining);
 }
 
 // The number GMP-ECM should factor for this entry, as text it evaluates itself:
@@ -8104,7 +8188,7 @@ async function exportNextRuns() {
         // t9 at 95%. Taking the max was the point of recording the depth.
         ? completionOdds(r.digits || 0, r.targetDigits || 0,
                          Math.max(confidentlyCleared(parseInt(r.rawCurves || r.curves) || 0,
-                                                     r.rawB1 || 0),
+                                                     r.rawB1 || 0, undefined, ecmBigNumber(r.digits)),
                                   sieveDepthDigits(r.n)))
         : 1);
   let ranked = runs;
@@ -8499,7 +8583,7 @@ async function exportNextRuns() {
     const finishOdds = GOAL_COMPLETE
       ? completionOdds(r.digits || 0, r.targetDigits || 0,
                        Math.max(confidentlyCleared(parseInt(r.rawCurves || r.curves) || 0,
-                                                   r.rawB1 || 0),
+                                                   r.rawB1 || 0, undefined, ecmBigNumber(r.digits)),
                                 sieveDepthDigits(r.n)))
       : 1;
     // The honest rate first: odds-per-hour times the chance a find finishes it.
@@ -13238,18 +13322,222 @@ function calibStats() {
 // work instead of uniformly modelled — and it sidesteps the model's known
 // uncertainty (the single-point pm1DefaultB2 fit, the re-derived stage-2 divisor)
 // for every run where the truth is on record.
+// PURE: how many of an ECM run's OWN curves its measured time (ms) belongs to.
+// GMP-ECM prints a sigma for every curve it runs (the worker always passes -v), so a
+// curve with no sigma came from a count — logged by hand, or a level taken as done —
+// and brought no time with it. A run logged as "74 curves at 11k" that later gained 50
+// timed curves holds 124 curves and the 50 curves' time: divided by 124, a curve looked
+// 2.5x quicker than it is. 1,312 runs in this data were like that (every one 74 at 11k
+// or 214 at 50k, the t20 and t25 counts), and the learned correction for t20 on
+// 9,000-25,000-digit numbers came out 4x too small. Contributors' curves (xs) are never
+// yours and never timed. P±1 is one pass: 1.
+function timedCurves(a) {
+  if (!a) return 0;
+  if (a.method === 'P-1' || a.method === 'P+1') return 1;
+  const xs = new Set(a.xs || []);
+  const own = (parseInt(a.curves) || 0) - xs.size;
+  if (Array.isArray(a.sigmas) && a.sigmas.length) {
+    const withSigma = a.sigmas.reduce((k, s) => k + (xs.has(s) ? 0 : 1), 0);
+    if (withSigma > 0 && withSigma < own) return withSigma;
+  }
+  return Math.max(0, own);
+}
 function attemptCpuSeconds(a, digits) {
-  if (a && a.ms > 0) return a.ms / 1000;   // measured — authoritative
   if (!a) return 0;
   const b1n = parseB1(a.b1);
   const b2n = a.b2 ? parseB1(a.b2) : null;
   const from = (a.method === 'P-1' && a.from) ? parseB1(a.from) : 0;
+  if (a.ms > 0) {                          // measured — authoritative, for the curves it covers
+    const own = a.method === 'ECM' ? Math.max(0, (parseInt(a.curves) || 0) - (a.xs || []).length) : 1;
+    const untimed = a.method === 'ECM' ? own - timedCurves(a) : 0;
+    return a.ms / 1000 + (untimed > 0 ? (estimateCpuSeconds(a.method, b1n, b2n, untimed, digits, 0) || 0) : 0);
+  }
   return estimateCpuSeconds(a.method, b1n, b2n, a.curves, digits, from > 0 && from <= b1n ? from : 0) || 0;
 }
 // True when every attempt in the list carries a real measurement, so callers can
 // say whether a total is measured or estimated rather than implying precision.
 function allMeasured(attempts) {
   return Array.isArray(attempts) && attempts.length > 0 && attempts.every(a => a && a.ms > 0);
+}
+
+// ── P-1 and P+1: how long one run takes ─────────────────────────────────────────
+// Timed with GMP-ECM 7.0.7 on one core, 18 Dec 2026, on numbers of 300 to 40,000 digits,
+// and checked against the server's own logged runs up to 111,000 digits. (Stage 2 was
+// timed on its own, as "B1=1000, B2=<the bound>-<its B2>": the same stage 2, the same
+// seconds.) Before this, P±1 was priced from three runs and came out 2.5x to 60x short:
+// eleven P-1 runs at B1=50k on 107,000-111,000 digits were planned at 9 minutes and took
+// 97 to 108 minutes each.
+//
+// Stage 1 raises a number to a power of about 1.44·B1 bits: B1 times a rate that depends
+// on the size only (PM1_STAGE1). P+1's Lucas chain takes PP1_COST.stage1 times as long.
+//
+// Stage 2 has two parts. One is GMP-ECM's blocks of polynomial work: it grows with B2
+// (PM1_STAGE2_W, at GMP-ECM's default B2 of each standard B1) and with the size about as
+// its 1.5th power (PM_STAGE2_SHAPE, measured from 300 to 40,000 digits). The other is a
+// setup it makes whatever the B2 — building a polynomial from its set S_1 — and it grows
+// with the size to the power PM_STAGE2_C_EXP, about 3: 4 seconds at 10,000 digits, 1.5
+// hours at 108,000. That is why a low B1 on a large number costs so much more than its
+// stage 1: at B1=50k stage 2 is 1.7x stage 1 at 10,000 digits, 7x at 40,000, and 36x at
+// 108,000.
+//
+// The fit is within 11% of each of the 35 timings it was made from (P-1 stage 2 at B1 11k
+// to 850M, 300 to 111,000 digits), and of the server's logged runs: P-1 at 1M on ~102,000
+// digits (19 runs), at 3M on 55,000-60,000 (138), at 50k on 35,000-40,000 (169). P+1 is
+// within 26% of its timings and the server's. On all 1,574 logged P±1 runs the time
+// taken is 0.92x this estimate at the median, and within 2x of that for 94% of them; the
+// old formula's median was 5.3x, with 54% within 2x of it.
+// (Eight logged P-1 runs at 110M on ~1,500 digits, 3 Oct 2026: seven took 1.7x this
+// estimate and one 0.93x. Timed alone here, that stage 2 takes 284 s, as the one says —
+// the seven ran eight at a time, before P±1 was held to a sixth of the cores.)
+//
+// GMP-ECM's own default B2 at each standard B1, as 7.0.7 prints it with -v (the same
+// on the server). P+1's differs from P-1's at 11k, 1M, 43M, 110M and 8.5G.
+const PM_DEFAULT_B2 = {
+  'P-1': [[11e3, 874396], [5e4, 9714820], [25e4, 170973772], [1e6, 1748900148], [3e6, 11184906436], [11e6, 93543157510],
+          [43e6, 1127796146400], [11e7, 4537600561228], [26e7, 25441962678786], [85e7, 205702226027130], [85e8, 8344912108691986]],
+  'P+1': [[11e3, 1260528], [5e4, 9714820], [25e4, 170973772], [1e6, 2758243096], [3e6, 11184906436], [11e6, 93543157510],
+          [43e6, 1512539543092], [11e7, 6083979467538], [26e7, 25441962678786], [85e7, 205702226027130], [85e8, 13494037011824400]],
+};
+// P-1 stage 1: seconds per unit of B1, by the number's digits.
+const PM1_STAGE1 = [[297, 4.53e-7], [948, 3.469e-6], [2429, 1.536e-5], [4917, 4.567e-5], [9833, 1.365e-4],
+                    [19724, 3.418e-4], [39448, 8.695e-4], [108906, 3.316e-3]];
+// P-1 stage 2, the part that grows with B2: seconds at 10,000 digits, by B2 — at the
+// default B2 of each standard B1 from 11k to 850M; for 8.5G, the line through the last
+// two carried on (nothing here has the memory to time it).
+const PM1_STAGE2_W = [[874396, 3.214], [9714820, 8.699], [170973772, 38.39], [1748900148, 160.0], [11184906436, 305.4],
+                      [93543157510, 867.4], [1127796146400, 3462], [4537600561228, 7077], [25441962678786, 17000],
+                      [205702226027130, 51090]];
+// …and how that part grows with the size: 1 at 10,000 digits.
+const PM_STAGE2_SHAPE = [[300, 0.002395], [1000, 0.01749], [2500, 0.1282], [5000, 0.3353], [10000, 1], [20000, 2.788],
+                         [40000, 8.960], [100000, 30.13]];
+// The setup: seconds at 10,000 digits, and the power of the size it grows with.
+const PM_STAGE2_C = 3.712, PM_STAGE2_C_EXP = 3.086;
+// P+1 against P-1 on the same number, at the same B1 and B2: its Lucas chain in stage 1,
+// and the two parts of stage 2.
+const PP1_COST = { stage1: 1.79, w: 1.49, c: 1.17 };
+
+// PURE: y at x, from rows [x, y] in rising order of x: straight between rows on log-log
+// axes, and the first and last of those lines carried on past the ends.
+function logLogAt(rows, x) {
+  const lx = Math.log(x);
+  let i = 0;
+  while (i < rows.length - 2 && lx > Math.log(rows[i + 1][0])) i++;
+  const [x0, y0] = rows[i], [x1, y1] = rows[i + 1];
+  return y0 * Math.exp(Math.log(y1 / y0) * (lx - Math.log(x0)) / Math.log(x1 / x0));
+}
+// PURE: the B2 GMP-ECM takes for a P±1 run when none is given — its own, at a standard
+// B1; elsewhere the fit the odds use (pm1DefaultB2, within 20% of these).
+function pmDefaultB2(method, b1) {
+  const row = (PM_DEFAULT_B2[method] || PM_DEFAULT_B2['P-1']).find(r => r[0] === b1);
+  return row ? row[1] : pm1DefaultB2(b1);
+}
+// PURE: the seconds of one P-1 or P+1 run's two stages on a d-digit number, on the
+// machine these were timed on. A B2 at or below B1 has no stage 2.
+function pmStageSeconds(method, b1, b2, d) {
+  const pp1 = method === 'P+1', x = d / 1e4;
+  const B2 = b2 || pmDefaultB2(method, b1);
+  const stage1 = b1 * logLogAt(PM1_STAGE1, d) * (pp1 ? PP1_COST.stage1 : 1);
+  if (!(B2 > b1)) return { stage1, stage2: 0 };
+  const grows = logLogAt(PM1_STAGE2_W, B2) * logLogAt(PM_STAGE2_SHAPE, d);
+  const setup = PM_STAGE2_C * Math.pow(x, PM_STAGE2_C_EXP);
+  return { stage1, stage2: grows * (pp1 ? PP1_COST.w : 1) + setup * (pp1 ? PP1_COST.c : 1) };
+}
+
+// ── ECM: how long one curve takes ──────────────────────────────────────────────
+// Until 22 Dec 2026 a curve was priced as 2 x 9.06e-11 x B1 x d^1.5 (from one P+1 run on
+// a 289-digit number) plus a stage 2 scaled by sqrt(B2/B1) — and on all 17,318 measured
+// ECM records it was 1.9x to 15x short, 4.1x at the median, with the error depending on
+// B1 as well as size, so the learned corrections hid it only where runs alike had been
+// made. Now it is GMP-ECM 7.0.5's own times, timed one curve at a time on 300 to 110,000
+// digits at B1 532 to 43M, set to the pace of the server's 17,318 records size by size:
+// 98% of them within 1.25x of this, the median 0.98x. (46 records at B1 11k on 8,100-8,500
+// digits were left out of the fit: they run 3.3x quicker than the same bound at 9,900
+// digits and 2.5x quicker than 50k at their own size — another machine, most likely.)
+//
+// Stage 1 is B1 times a rate that depends on the size only (ECM_STAGE1, s per unit of
+// B1): its work is one curve operation per bit of the product of the prime powers up to
+// B1. Where two bounds were run on numbers of the same size the server's rate agrees
+// within 5-15% (B1 532, 2420 and 11,000 at 40,000-60,000 digits) — that is what makes
+// one table hold across bounds. GMP-ECM changes its arithmetic with the size (MODMULN,
+// mpz_mod, REDC, at thresholds each build tunes for its CPU), so this machine's own times
+// ran 0.5-1.0x the server's depending on size: they give the shape, the server the level.
+// Stage 2 is GMP-ECM's blocks of polynomial work up to B2: a factor of B2 (ECM_STAGE2_W,
+// seconds at 10,000 digits) times one of the size (ECM_STAGE2_SHAPE) — about 0.2-0.6x
+// stage 1 at GMP-ECM's default B2.
+//
+// GMP-ECM's own default B2 at each standard B1, as 7.0.4, 7.0.5 and 7.0.7 print it. It
+// differs with the size: on a number under 2^1920 (30 machine words: 9.5 x 10^577, so
+// every number of 577 digits and all but the top 6% of those with 578) stage 2 is done
+// with GMP-ECM's number-theoretic transform, which takes another polynomial and another B2. The server's log has the one B2 on every entry up to 578
+// digits and the other from 586 on, and all three builds switch at exactly 2^1920 here.
+// (Until 23 Dec 2026 the line was drawn at 390 digits and called "batch curves (param
+// 1)". That is a different switch — the CURVE type, which two of those builds change at
+// 385 digits and the third not below 1,000 — and the server does not make it at all: every
+// dated run in its log, down to 229 digits, has the 64-bit sigma of a standard curve.)
+// The odds are read at these too, since 23 Dec 2026: the README's counts go with the
+// first column (its B2 column is this one, rounded) and GMP-ECM 7's counts for larger
+// numbers with the second (ECM_TABLE).
+const ECM_RUN_B2 = [[532, 24246, 19446], [2420, 186156, 257260], [11e3, 1873422, 1684420], [5e4, 12746592, 15446350],
+  [25e4, 128992510, 183032866], [1e6, 1045563762, 974637522], [3e6, 5706890290, 4592487916],
+  [11e6, 35133391030, 30114149530], [43e6, 240490660426, 198654756318], [11e7, 776278396540, 900514153782],
+  [26e7, 3178559884516, 3079973376496], [85e7, 15892628251516, 15716618487586], [85e8, 425333297939572, 459343817953036]];
+const ECM_NTT_MAX_DIGITS = 578;
+// ECM stage 1: seconds per unit of B1, by the number's digits (the server's pace).
+const ECM_STAGE1 = [[230, 2.824e-6], [500, 1.477e-5], [1000, 4.202e-5], [2000, 0.0001262], [4000, 0.0004634], [8000, 0.0009555], [16000, 0.002671], [32000, 0.006831], [64000, 0.01717], [140000, 0.05023]];
+// ECM stage 2: seconds at 10,000 digits by B2 (timed to 2e11 — B1 = 43M; past that, the
+// line through the last two carried on), and the factor for the size.
+const ECM_STAGE2_W = [[19446, 0.5237], [257260, 2.028], [1684420, 5.199], [15446350, 21.04], [183032866, 81.73],
+                      [974637522, 245.5], [4592487916, 803.5], [30114149530, 2466], [198654756318, 6364]];
+const ECM_STAGE2_SHAPE = [[230, 0.005425], [500, 0.01314], [1000, 0.03181], [2000, 0.09108], [4000, 0.214], [8000, 0.4474], [16000, 0.9632], [32000, 3.695], [64000, 8.289], [140000, 22.41]];
+// PURE: whether GMP-ECM takes its larger numbers' stage 2 on a number of this many
+// digits. A size that is not known reads as a small number's — the README's table.
+function ecmBigNumber(numDigits) { return numDigits > ECM_NTT_MAX_DIGITS; }
+// PURE: GMP-ECM's default B2 for an ECM curve at B1, on a number over 2^1920 (big) or
+// under it — the range it prints, which for a default run is the range covered. At a
+// standard bound the table's own value; between two, the line through them (log-log);
+// past either end, that end's trend.
+const _ECM_RUN_ROW = new Map(ECM_RUN_B2.map(r => [r[0], r]));
+function ecmClassB2(b1, big) {
+  const T = ECM_RUN_B2, col = big ? 2 : 1;
+  const row = _ECM_RUN_ROW.get(b1);
+  if (row) return row[col];
+  let i = 0;
+  while (i < T.length - 2 && b1 > T[i + 1][0]) i++;
+  const x0 = Math.log(T[i][0]), x1 = Math.log(T[i + 1][0]), y0 = Math.log(T[i][col]), y1 = Math.log(T[i + 1][col]);
+  return Math.exp(y0 + (Math.log(Math.max(b1, 2)) - x0) / (x1 - x0) * (y1 - y0));
+}
+// PURE: the B2 GMP-ECM takes for an ECM curve when none is given, on a d-digit number
+// (a size that is not known is priced as a large number's, as it always was).
+function ecmRunB2(b1, d) {
+  return ecmClassB2(b1, !(d > 0 && d <= ECM_NTT_MAX_DIGITS));
+}
+// What a B2 HANDED to GMP-ECM really covered. It prints the B2 it was given (ecm.c: "if
+// the user gave B2, print that B2"), and runs whole blocks that reach further: k·dF
+// roots from i0, so the range ends at (i1 − d2 + 1)·d1 + d2 − 1 (bestd.c) — a formula
+// that gives every default B2 in ECM_RUN_B2 from the blocks `ecm -v` prints. The exports
+// up to 8 Dec 2026 handed it the README's B2, so most of the log's curves at 11,000 and
+// 50,000 read "1,900,000" and "13,000,000" and covered 2.44M and 15.4M — on a larger
+// number the very blocks of its default run at 50,000. (7.0.4, 7.0.5 and 7.0.7 agree;
+// tests.js asks them.)
+// [B1, B2 handed, covered on a number under 2^1920, covered on a larger one]
+const ECM_HANDED_B2 = [[11000, 1900000, 2513292, 2438110], [12322, 1684420, 1875732, 1684420], [50000, 13000000, 15306072, 15446350]];
+// PURE: a logged ECM run's stage 2 — { big, B2 }: which kind of number it ran on, and
+// the range it covered. One of GMP-ECM's two defaults for its B1 says the kind by itself
+// (and goes on saying it after the number has shrunk past 578 digits); anything else is
+// read by the number's size today. No B2 logged: the default for that size.
+function ecmRunStage2(b1, b2, numDigits) {
+  let big = ecmBigNumber(numDigits);
+  if (!(b2 > 0)) return { big, B2: ecmClassB2(b1, big) };
+  const row = _ECM_RUN_ROW.get(b1);
+  if (row && (b2 === row[1]) !== (b2 === row[2])) big = b2 === row[2];
+  const handed = ECM_HANDED_B2.find(r => r[0] === b1 && r[1] === b2);
+  return { big, B2: handed ? handed[big ? 3 : 2] : b2 };
+}
+// PURE: the seconds of one ECM curve's two stages on a d-digit number.
+function ecmStageSeconds(b1, b2, d) {
+  const B2 = b2 || ecmRunB2(b1, d);
+  const stage1 = b1 * logLogAt(ECM_STAGE1, d);
+  return { stage1, stage2: B2 > b1 ? logLogAt(ECM_STAGE2_W, B2) * logLogAt(ECM_STAGE2_SHAPE, d) : 0 };
 }
 
 // resumeFromB1 (P-1 only): the B1 to which stage 1 is already done and kept — the run
@@ -13260,57 +13548,16 @@ function allMeasured(attempts) {
 function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits, resumeFromB1) {
   if (!b1 || !cofactorDigits) return null;
   const d = cofactorDigits;
-  const c = parseInt(curves) || 1;
-  // Per-method stage-1 cost (per the SAME B1), relative to P+1 = 1.0. The three
-  // methods do different per-step work: P-1 is a single modular exponentiation
-  // (~1 mulmod/step), P+1 a Lucas sequence (~2×), ECM elliptic-curve point ops
-  // (~2× P+1). These are standard approximate ratios; exact values depend on the
-  // mulmod backend GMP-ECM selects. The constant below is anchored to a real P+1
-  // run, so P+1 is exact and the others are scaled relative to it.
-  const methodCost = method === 'P-1' ? 0.5 : method === 'ECM' ? 2.0 : 1.0; // P+1 = 1.0
-  // Stage 1 ∝ B1 × d^1.5 (FFT mulmod dominates). Calibrated to a real GMP-ECM 7.0.5
-  // P+1 run on a single AMD 7900 core: B1=1e7, d=289 → Step 1 = 4.45s.
-  const k_s1 = 9.06e-11;
-  const stage1 = methodCost * k_s1 * b1 * Math.pow(d, 1.5);
-  const done = (method === 'P-1' && resumeFromB1 > 0) ? Math.min(1, resumeFromB1 / b1) : 0;
-
-  // Stage 2: scales with sqrt(B2/B1) and sqrt(d). When B2 isn't given explicitly,
-  // GMP-ECM picks its own default that differs meaningfully by method (confirmed
-  // directly: a real P-1 run at B1=110,000,000 had an actual B2 of
-  // 4,537,600,561,228 — nowhere close to a flat 18xB1, which was the previous
-  // assumption here and is off by a factor of 2000+ at that scale). ecmDefaultB2
-  // uses ECM_TABLE's own verified default-B2 column for ECM mode; pm1DefaultB2 is
-  // a single-point-calibrated approximation for P-1/P+1 (no published table
-  // exists for those). The divisor below is RE-DERIVED (not the original 9.76)
-  // to still match the one real, directly-observed calibration measurement this
-  // whole formula is anchored to (B1=1e7, P+1, d=289 → Step 2 = 3.31s) — but now
-  // computed using the corrected B2 estimate at that point instead of the old
-  // wrong 1.8e8 guess. This means the divisor itself inherits pm1DefaultB2's own
-  // uncertainty (it assumes that formula is also accurate at B1=1e7, not just at
-  // the B1=110M point it was directly verified against) — better than a
-  // confirmed-wrong constant, but still an approximation, not a certainty.
-  const b2eff = b2 || (method === 'ECM' ? ecmDefaultB2(b1) : pm1DefaultB2(b1));
-  let stage2;
-  if (method === 'ECM') {
-    stage2 = stage1 * Math.sqrt(b2eff / b1) / 285.97 * Math.sqrt(d / 100);
-  } else {
-    // P±1 stage 2, fitted to two measured P-1 runs at B1=3e6 on one machine: E(3524),
-    // 10,272 digits — step 1 415 s, step 2 186 s; E(9778), 32,848 digits — step 1 2,029 s,
-    // step 2 1,380 s. Stage 2 is 0.45× and 0.68× stage 1 there (GMP-ECM's default B2
-    // keeps it below stage 1), where the ECM-shaped formula above said 2.3× and 4.1×:
-    // every large P±1 estimate came out 2–3× too long. Stage 1 was within 12%. Below
-    // 10,272 digits the ratio flattens to the old formula's 0.39 at 289 digits, and B2
-    // scales it as before, relative to the default B2 at B1=3e6 where it was measured.
-    const R = 0.449 * Math.pow(Math.max(d, 50) / 10272, d >= 10272 ? 0.357 : 0.041);
-    stage2 = stage1 * R * Math.sqrt((b2eff / b1) / (pm1DefaultB2(3e6) / 3e6));
+  // P-1/P+1: a single run (the curves field is ignored).
+  if (method === 'P-1' || method === 'P+1') {
+    const t = pmStageSeconds(method, b1, b2, d);
+    const done = (method === 'P-1' && resumeFromB1 > 0) ? Math.min(1, resumeFromB1 / b1) : 0;
+    return t.stage1 * (1 - done) + t.stage2;
   }
-
-  const perCurve = stage1 * (1 - done) + stage2;
-
-  // P-1/P+1: single run (curves field ignored). ECM: multiplied by curve count.
-  const isPM1 = method === 'P-1' || method === 'P+1';
-  const totalCurves = isPM1 ? 1 : c;
-  return perCurve * totalCurves;
+  // ECM: curves times one curve (ecmStageSeconds, above).
+  const c = parseInt(curves) || 1;
+  const t = ecmStageSeconds(b1, b2, d);
+  return (t.stage1 + t.stage2) * c;
 }
 
 // ── Time estimates learned from your own runs ──────────────────────────────────
@@ -13323,16 +13570,34 @@ function estimateCpuSecondsRaw(method, b1, b2, curves, cofactorDigits, resumeFro
 // PURE: the half-decade a positive number falls in (10,272 digits → 8; B1=3e6 → 12).
 function halfDecade(x) { return x > 0 ? Math.floor(Math.log10(x) * 2) : null; }
 
-// PURE: from samples { method, digits, b1, ratio, at } — ratio is the actual time over
-// the model's raw estimate, at is when the run happened — the median ratio for each
-// method, method+size, method+B1 and method+size+B1 that has at least `min` runs, each
-// from its most recent `keep` runs, so it follows a change in how you run.
-function buildTimeCorrections(samples, opts) {
-  const keep = (opts && opts.keep) || 200, min = (opts && opts.min) || 8;
+// ── Days the whole machine ran off its pace ───────────────────────────────────
+// On 17 Sept and on 24 and 25 Oct 2026 every run in the log — ECM and P-1 alike, at every
+// size — took 2.1 to 2.5 times what the same runs take on any other day (a second batch
+// beside it, or another machine: the log cannot tell which). Read as they stood, those
+// three days taught the table that three KINDS of run are slow, because most of the
+// latest runs of those kinds fell on them: P-1 at B1 1M-3M on 10,000-32,000 digits was
+// priced at 1.77x where 0.79x is right, P-1 at 250k on 32,000-100,000 digits at 1.72x for
+// 0.82x, ECM at 250k on 316-1,000 digits at 2.03x for about 1.0x.
+// So each day is first given its own pace. A day whose runs, taken together, took over
+// OFF_DAY_PACE times as long as the days usually do — or under one part in OFF_DAY_PACE —
+// is an off day. Its pace is then measured properly: each of its runs against what runs
+// of the same kind took on the ordinary days (the table built from those days alone),
+// and the median of that. Its runs are divided by that pace before they are grouped, so
+// they still say how one kind of run compares with another and no longer pass the day off
+// as the kind. (A day needs `min` runs to be judged, and five judged days are needed to
+// know what is usual.) If the latest three days are all off the same way it is the
+// machine that has changed, and their pace multiplies every estimate.
+const OFF_DAY_PACE = 1.5;
+// PURE: the samples a correction may be learned from.
+function usableTimeSamples(samples) {
+  return (samples || []).filter(x => x && x.method && x.ratio > 0.05 && x.ratio < 20);
+}
+// PURE: the median ratio of each method, method+size, method+B1 and method+size+B1 with
+// at least `min` samples, each from its most recent `keep`.
+function medianTimeFactors(samples, keep, min) {
   const groups = new Map();
   const add = (key, x) => { if (!groups.has(key)) groups.set(key, []); groups.get(key).push(x); };
-  for (const x of samples || []) {
-    if (!x || !x.method || !(x.ratio > 0.05 && x.ratio < 20)) continue;
+  for (const x of samples) {
     const d = halfDecade(x.digits), b = halfDecade(x.b1);
     add(x.method, x);
     if (d != null) add(x.method + '|d' + d, x);
@@ -13342,10 +13607,53 @@ function buildTimeCorrections(samples, opts) {
   const table = {};
   for (const [key, list] of groups) {
     if (list.length < min) continue;
-    const r = list.slice().sort((x, y) => (y.at || 0) - (x.at || 0)).slice(0, keep).map(x => x.ratio).sort((x, y) => x - y);
-    const mid = r.length >> 1;   // a true median: with an even count, the mean of the two middle values
-    table[key] = { factor: r.length % 2 ? r[mid] : (r[mid - 1] + r[mid]) / 2, runs: list.length };
+    // (_median is a true median: with an even count, the mean of the two middle values)
+    table[key] = { factor: _median(list.slice().sort((x, y) => (y.at || 0) - (x.at || 0)).slice(0, keep).map(x => x.ratio)), runs: list.length };
   }
+  return table;
+}
+// PURE: from samples { method, digits, b1, ratio, at } — at is the same for all runs of
+// one day — the off days as a Map(at -> pace), and `now`, the pace to expect of the next
+// run (1 unless the latest three judged days are all off the same way).
+function dayPaces(samples, opts) {
+  const keep = (opts && opts.keep) || 200, min = (opts && opts.min) || 8;
+  const byDay = new Map();
+  for (const x of usableTimeSamples(samples)) {
+    if (!(x.at > 0)) continue;
+    if (!byDay.has(x.at)) byDay.set(x.at, []);
+    byDay.get(x.at).push(x);
+  }
+  const days = [...byDay].filter(([, list]) => list.length >= min).map(([at, list]) => ({ at, list, pace: _median(list.map(x => x.ratio)) })).sort((a, b) => a.at - b.at);
+  const off = new Map();
+  if (days.length < 5) return { off, now: 1 };
+  const usual = _median(days.map(d => d.pace));
+  const isOff = (pace) => pace > OFF_DAY_PACE || pace < 1 / OFF_DAY_PACE;
+  const offDays = days.filter(d => isOff(d.pace / usual));
+  if (!offDays.length) return { off, now: 1 };
+  // What each kind of run takes on the ordinary days, to measure the off days against.
+  const offAt = new Set(offDays.map(d => d.at));
+  const ordinary = medianTimeFactors(usableTimeSamples(samples).filter(x => !offAt.has(x.at)), keep, min);
+  for (const d of days) d.pace = offAt.has(d.at) ? _median(d.list.map(x => x.ratio / correctionFor(ordinary, x.method, x.digits, x.b1, usual))) : 1;
+  for (const d of offDays) off.set(d.at, d.pace);
+  const last = days.slice(-3);
+  const changed = last.every(d => d.pace > OFF_DAY_PACE) || last.every(d => d.pace < 1 / OFF_DAY_PACE);
+  return { off, now: changed ? _median(last.map(d => d.pace)) : 1 };
+}
+
+// PURE: from samples { method, digits, b1, ratio, at } — ratio is the actual time over
+// the model's raw estimate, at is when the run happened — the median ratio for each
+// method, method+size, method+B1 and method+size+B1 that has at least `min` runs, each
+// from its most recent `keep` runs, so it follows a change in how you run. Off days are
+// read at their own pace first (dayPaces, above; opts.pace hands them in where they have
+// been worked out already).
+function buildTimeCorrections(samples, opts) {
+  const keep = (opts && opts.keep) || 200, min = (opts && opts.min) || 8;
+  const pace = (opts && opts.pace) || dayPaces(samples, opts);
+  const table = medianTimeFactors(usableTimeSamples(samples).map(x => {
+    const dayPace = pace.off.get(x.at);
+    return dayPace ? { method: x.method, digits: x.digits, b1: x.b1, ratio: x.ratio / dayPace, at: x.at } : x;
+  }), keep, min);
+  if (pace.now !== 1) for (const key of Object.keys(table)) table[key].factor *= pace.now;
   return table;
 }
 
@@ -13378,9 +13686,9 @@ function timeCorrections() {
       const day = a.lastRun || a.date;
       const at = day ? Date.parse(String(day).slice(0, 10) + 'T23:59:59Z') / 1000 : NaN;
       if (!isFinite(at) || (newest.get(n) || 0) > at) continue;
-      const pm1 = a.method === 'P-1' || a.method === 'P+1';
-      // YOUR curves only: a.ms is your time, so a contributor's curves (xs) are left out.
-      const b1 = parseB1(a.b1), curves = pm1 ? 1 : (parseInt(a.curves) || 0) - ((a.xs || []).length);
+      // The curves a.ms is the time OF: yours, and only those that came with a time
+      // (timedCurves) — a contributor's curves and a count logged by hand are left out.
+      const b1 = parseB1(a.b1), curves = timedCurves(a);
       if (!b1 || curves <= 0) continue;
       // A continued P-1 run's time is the rest of its stage 1 and its stage 2: priced as that.
       const from = (a.method === 'P-1' && a.from) ? parseB1(a.from) : 0;
@@ -13388,7 +13696,8 @@ function timeCorrections() {
       if (raw > 0) samples.push({ method: a.method, digits, b1, ratio: (a.ms / 1000) / raw, at });
     }
   }
-  _timeCorrections = { table: buildTimeCorrections(samples), samples: samples.length };
+  const pace = dayPaces(samples);       // once: the table is built with it, the report names its days
+  _timeCorrections = { table: buildTimeCorrections(samples, { pace }), samples: samples.length, pace };
   return _timeCorrections;
 }
 
@@ -13414,9 +13723,17 @@ function renderTimeCorrections() {
     if (g) rows.push('<tr><td>' + m + '</td><td>' + label(d) + '</td><td>' + g.runs.toLocaleString() + '</td><td>×' + g.factor.toFixed(2) + '</td></tr>');
   }
   if (!rows.length) return '';
+  // The off days (dayPaces), named: a reader of this table should know which days were
+  // read at their own pace, and that the machine is taken to have changed when it is.
+  const off = tc.pace ? [...tc.pace.off].sort((a, b) => a[0] - b[0]) : [];
+  const dayName = (at) => new Date(at * 1000).toISOString().slice(0, 10);
+  const offNote = (off.length ? ' ' + off.length + (off.length === 1 ? ' day' : ' days') + ' on which every kind of run took far more or less than usual '
+      + (off.length === 1 ? 'is' : 'are') + ' read at that day\'s own pace, so that it is not taken for a property of the runs made on it: '
+      + off.slice(-6).map(([at, pace]) => dayName(at) + ' (×' + pace.toFixed(1) + ')').join(', ') + (off.length > 6 ? ' and ' + (off.length - 6) + ' earlier' : '') + '.' : '')
+    + (tc.pace && tc.pace.now !== 1 ? ' The latest three days all ran at about ×' + tc.pace.now.toFixed(1) + ' the usual pace: the machine is taken to have changed, and every estimate is multiplied by that.' : '');
   return '<div class="modal-section"><div class="modal-section-label">Time estimates — learned from ' + tc.samples.toLocaleString() + ' of your runs</div>'
     + '<table style="width:100%;border-collapse:collapse;font-size:11px;text-align:left"><thead><tr><th>method</th><th>digits</th><th>runs</th><th>actual ÷ model</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>'
-    + '<div class="yield-notes"><div>Each estimate is the model\'s, times what runs of the same method, size and B1 have actually taken here — from the latest 200 of each kind, so it follows changes in how you run. With fewer than 8 such runs, the overall factor (×' + calibFactor().toFixed(2) + ') is used.</div></div></div>';
+    + '<div class="yield-notes"><div>Each estimate is the model\'s, times what runs of the same method, size and B1 have actually taken here — from the latest 200 of each kind, so it follows changes in how you run. With fewer than 8 such runs, the overall factor (×' + calibFactor().toFixed(2) + ') is used.' + offNote + '</div></div></div>';
 }
 
 function fmtCpuTime(seconds) {
@@ -13532,7 +13849,16 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // This replaces the broken "highest B1 seen" logic that leapt straight to 55d+.
   const COVERED = 0.55;
   const coverageP = {};
-  for (const d of levels) coverageP[d] = ecmProbForDigit(d, ecmAttempts);
+  const ecmRuns = ecmRunsOf(ecmAttempts, digits);          // each logged run as it ran, read once
+  for (const d of levels) coverageP[d] = ecmRunsProb(d, ecmRuns);
+  // …and the same coverage across each level's band, for what a run is WORTH. coverageP
+  // itself stays as it is: "is the 35-digit level done?" is a question about 35-digit
+  // factors, which is what a t-level has always meant.
+  // Built below from curveOdds, the same cached per-bound arrays applyRun uses, so a run
+  // already made and a run the plan adds land on the state by one rule — and so that this
+  // costs one pass over the runs rather than 20 calls per level into ecmProbForDigit
+  // (which took the planning of 200 entries from 70 ms to 555).
+  const coverageBand = {};
 
   // ── What a run is worth (14 Dec 2026) ──
   //
@@ -13558,19 +13884,35 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // each bound this plan meets, fetched once — the odds of a P±1 run or an ECM curve.
   // Fetched once because a plan values up to five runs three times over; asked of
   // the memos each time, it cost 2.5× the planning time of the plans before.
-  const W = levels.map(d => pFactorExists(d, digits, provenDigits));
-  const _odds = new Map();
-  const pmOdds = (b, method) => {             // pm1Probability at bounds b, per level
-    const key = method + b.b1 + '|' + b.b2;
-    let v = _odds.get(key);
-    if (!v) _odds.set(key, v = levels.map(d => pm1Probability(d, b.b1, b.b2, method)));
+  // W is the expected number of factors in each level's band (bandWeight), and the odds
+  // are read across that same band: per level an array over its points (bandOdds),
+  // averaged only once a run's whole contribution is worked out. `pm1Probability(x, ...)`
+  // and `ecmCurveProb(x, ...)` are asked about a factor of 10^(x-0.5), so 10^s is asked
+  // at s + 0.5.
+  const W = levels.map(d => bandWeight(d, digits, provenDigits));
+  const bandW = levels.map(d => bandWeights(d, digits, provenDigits));
+  const banded = (key, build) => {            // kept across entries (see _bandOddsMemo)
+    let v = _bandOddsMemo.get(key);
+    if (v === undefined) {
+      if (_bandOddsMemo.size >= BAND_MEMO_MAX) _bandOddsMemo.clear();
+      _bandOddsMemo.set(key, v = build());
+    }
     return v;
   };
-  const curveOdds = (b1) => {                 // one ECM curve at B1, per level
-    let v = _odds.get(b1);
-    if (!v) _odds.set(b1, v = levels.map(d => ecmCurveProb(d, b1)));
-    return v;
-  };
+  const pmOdds = (b, method) =>               // pm1Probability at bounds b, per level
+    banded(bandMemoKey(method, b.b1, b.b2, digits, provenDigits),
+           () => levels.map(d => bandOdds(s => pm1Probability(s + 0.5, b.b1, b.b2, method), d, digits, provenDigits)));
+  // One ECM curve at B1, per level, as log(1 − odds): everything that reads it wants
+  // (1 − q)^curves at every point of the band, and the logarithm is the costly half.
+  // The curve is the run's: `big` says which stage 2 (a number over 2^1920 or under it)
+  // and B2 the range it covered — both left out for a run the plan adds, which gets
+  // GMP-ECM's default on this number; a logged run brings its own (ecmRunStage2).
+  const bigNumber = ecmBigNumber(digits);
+  const curveLogMiss = (b1, big = bigNumber, B2 = 0) => banded(bandMemoKey(big ? 'qL' : 'qS', b1, B2, digits, provenDigits),
+    () => levels.map(d => bandOdds(s => Math.log1p(-ecmCurveProb(s + 0.5, b1, big, B2)), d, digits, provenDigits)));
+  // …and the same curve read AT each level, for "is this level done, and how many curves
+  // short is it" — a t-level has always meant a factor of exactly that many digits.
+  const curveOddsAt = (b1) => banded(bandMemoKey(bigNumber ? 'atL' : 'atS', b1, 0, digits, 0), () => levels.map(d => ecmCurveProb(d, b1, bigNumber)));
   const _ecmSec = new Map();
   const ecmSeconds = (b1, curves) => {
     const key = b1 + '|' + curves;
@@ -13588,14 +13930,16 @@ function recommendNextRun(digits, attempts, provenDigits) {
     const out = [];
     let suggested = 0;
     for (let i = 0; i < levels.length; i++) {
-      const d = levels[i], pBefore = st.ecm[i];
+      const d = levels[i], pBefore = st.ecmAt[i];
       if (pBefore >= COVERED) continue;             // this level effectively done
-      // …or proven empty by the sieve. Its curves would still be credited with what they
-      // find at the levels above (as every run is), and on a fresh sieved number four
-      // curves at B1=532 were planned as "Search the 10-digit level" for that.
-      if (!(W[i] > 0)) continue;
+      // …or proven empty by the sieve: no run is AIMED at a level whose own factors
+      // (d digits) the sieve has ruled out, nor at one whose band has no room. Its curves
+      // would still be credited with what they find in every band (as every run is), and
+      // on a fresh sieved number four curves at B1=532 were planned as "Search the
+      // 10-digit level" for that.
+      if (!(W[i] > 0) || (provenDigits > 0 && d <= provenDigits)) continue;
       const b1       = optimalB1(d);
-      const Copt     = ecmOptimalCurves(d);
+      const Copt     = ecmOptimalCurves(d, bigNumber);
       // effective curves already done at this level (invert the probability model)
       const haveEff  = Math.round(ecmCurvesForOdds(Math.min(pBefore, 0.99), 1 / Copt));
       const targetCv = Math.round(Copt);            // ~63% completion
@@ -13661,23 +14005,33 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // factor is the same correction for ECM.
   // P±1's coverage per level from the best P-1 run `pm` and best P+1 run `pp`
   // (pmCoverage's rule, from the cached odds).
-  const pmCovs = (pm, pp) => {
+  // Kept across entries like the odds it is made of: the runs made are few distinct bounds
+  // (18 in the live data), so the pairs met are few too, and working this out afresh for
+  // every state and every P±1 candidate was over a third of the planning time.
+  const pmKey = (b) => b ? b.b1 + ':' + b.b2 : '-';
+  const pmCovs = (pm, pp) => banded(bandMemoKey('cov', pmKey(pm), pmKey(pp), digits, provenDigits), () => {
     const A = pm && pmOdds(pm, 'P-1'), B = pp && pmOdds(pp, 'P-1'), C = pp && pmOdds(pp, 'P+1');
-    return levels.map((d, i) => pmCoverageOf(A ? A[i] : 0, B ? B[i] : 0, C ? C[i] : 0));
-  };
+    return levels.map((d, i) => bandW[i].map((_, j) =>
+      pmCoverageOf(A ? A[i][j] : 0, B ? B[i][j] : 0, C ? C[i][j] : 0)));
+  });
   const valueRun = (st, run) => {
     let g = 0, bestD = levels[0] || 15, bestContrib = -1, bestEcmCov = 0;
     const P = st.P || (st.P = pmCovs(st.pm, st.pp));
-    const q = run.method === 'ECM' ? curveOdds(run.b1) : null;
-    const Pn = q ? null : pmCovs(run.method === 'P-1' && outranks(run, st.pm) ? run : st.pm,
+    // (ecmMissAll's (1 − q)^curves, with log(1 − q) already taken: see curveOdds.)
+    const lq = run.method === 'ECM' ? curveLogMiss(run.b1) : null;
+    const Pn = lq ? null : pmCovs(run.method === 'P-1' && outranks(run, st.pm) ? run : st.pm,
                                  run.method === 'P+1' && outranks(run, st.pp) ? run : st.pp);
     for (let i = 0; i < levels.length; i++) {
-      const E = st.ecm[i];
-      const add = q ? (1 - P[i]) * (1 - E) * (1 - ecmMissAll(q[i], run.curves))
-                    : (1 - E) * Math.max(0, Pn[i] - P[i]);
+      const E = st.ecm[i], w = bandW[i];
+      let add = 0, cov = 0;
+      for (let j = 0; j < w.length; j++) {
+        add += w[j] * (lq ? (1 - P[i][j]) * (1 - E[j]) * (1 - Math.exp(run.curves * lq[i][j]))
+                          : (1 - E[j]) * Math.max(0, Pn[i][j] - P[i][j]));
+        cov += w[j] * E[j];
+      }
       const contrib = W[i] * add;
       g += contrib;
-      if (contrib > bestContrib) { bestContrib = contrib; bestD = levels[i]; bestEcmCov = E; }
+      if (contrib > bestContrib) { bestContrib = contrib; bestD = levels[i]; bestEcmCov = cov; }
     }
     return { gain: g * 100, bestD, bestEcmCov, bestShare: g > 0 ? bestContrib / g : 0 };
   };
@@ -13685,11 +14039,13 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // (1 − p)^curves), so they multiply what is left uncovered.
   const applyRun = (st, run) => {
     if (run.method === 'ECM') {
-      const q = curveOdds(run.b1);
-      return { ecm: st.ecm.map((E, i) => 1 - (1 - E) * ecmMissAll(q[i], run.curves)), pm: st.pm, pp: st.pp, P: st.P };
+      const lq = curveLogMiss(run.b1), qa = curveOddsAt(run.b1);
+      return { ecm: st.ecm.map((E, i) => E.map((e, j) => 1 - (1 - e) * Math.exp(run.curves * lq[i][j]))),
+               ecmAt: st.ecmAt.map((E, i) => 1 - (1 - E) * ecmMissAll(qa[i], run.curves)),
+               pm: st.pm, pp: st.pp, P: st.P };
     }
     return {
-      ecm: st.ecm,
+      ecm: st.ecm, ecmAt: st.ecmAt,
       pm: run.method === 'P-1' && outranks(run, st.pm) ? { b1: run.b1, b2: run.b2 } : st.pm,
       pp: run.method === 'P+1' && outranks(run, st.pp) ? { b1: run.b1, b2: run.b2 } : st.pp,
     };
@@ -13705,12 +14061,26 @@ function recommendNextRun(digits, attempts, provenDigits) {
       if (a.method !== method) continue;
       const b1 = parseB1(a.b1);
       if (!(b1 > 0)) continue;
-      const b2 = parseB1(a.b2) || pm1DefaultB2(b1);
+      const b2 = parseB1(a.b2) || pmDefaultB2(a.method, b1);
       if (!best || b1 > best.b1 || (b1 === best.b1 && b2 > best.b2)) best = { b1, b2 };
     }
     return best;
   };
-  const state0 = { ecm: levels.map(d => coverageP[d]), pm: realBestPm1('P-1'), pp: realBestPm1('P+1') };
+  for (const [i, d] of levels.entries()) {
+    const nodes = bandSizes(d, digits, provenDigits);
+    const miss = nodes.map(() => 1);
+    for (const r of ecmRuns) {
+      if (r.I > 0) {                           // -I runs: their own schedule, per node
+        for (let j = 0; j < nodes.length; j++) miss[j] *= 1 - ecmProbabilityWithI(nodes[j] + 0.5, r.b1, r.curves, r.I, r.big);
+      } else {
+        const lq = curveLogMiss(r.b1, r.big, r.B2)[i];
+        for (let j = 0; j < nodes.length; j++) miss[j] *= Math.exp(r.curves * lq[j]);
+      }
+    }
+    coverageBand[d] = miss.map(m => 1 - m);
+  }
+  const state0 = { ecm: levels.map(d => coverageBand[d]), ecmAt: levels.map(d => coverageP[d]),
+                   pm: realBestPm1('P-1'), pp: realBestPm1('P+1') };
   // Best EXISTING attempt per method (if any) — a later, higher-B1 attempt
   // subsumes an earlier lower one, so only the highest B1 tried matters here.
   const bestExistingPm1 = (method) => {
@@ -13732,7 +14102,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // well-spaced set spanning the practical range) instead of a continuous
   // "priorB1 * 10". A continuous value derived from each entry's own arbitrary
   // historical B1 makes every entry's escalation target UNIQUE — which thrashes
-  // dickmanRho's cache (keyed on a value derived from B1): benchmarked this
+  // the odds cache (keyed on a value derived from B1): benchmarked this
   // directly and it turned a ~0.15ms/entry ranking pass into over 200ms/entry,
   // i.e. what would be a full working day to rank a few thousand candidates.
   // Snapping bounds the number of distinct B1 values ever evaluated across ALL
@@ -13761,8 +14131,8 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // cache-safe (a per-entry ratio would just reintroduce the thrashing problem
   // fixed above). See pm1DefaultB2's own definition (top-level, shared with
   // estimateCpuSeconds) for the formula and its derivation.
-  if (priorP1)  { priorP1.b1  = snapDownB1(priorP1.b1);  priorP1.b2  = pm1DefaultB2(priorP1.b1); }
-  if (priorPp1) { priorPp1.b1 = snapDownB1(priorPp1.b1); priorPp1.b2 = pm1DefaultB2(priorPp1.b1); }
+  if (priorP1)  { priorP1.b1  = snapDownB1(priorP1.b1);  priorP1.b2  = pmDefaultB2('P-1', priorP1.b1); }
+  if (priorPp1) { priorPp1.b1 = snapDownB1(priorPp1.b1); priorPp1.b2 = pmDefaultB2('P+1', priorPp1.b1); }
   // A P±1 run longer than this is not recommended at all.
   //
   // Two rules that look similar and are not. SUBSTITUTING a smaller B1 to fit is
@@ -13812,7 +14182,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // level's ECM curves, then D + 5). A level is done once its expected curves are
   // (coverage 1 − 1/e: the README's "after performing the expected number of curves").
   const ecmLevelB1 = (() => {
-    for (const row of ECM_TABLE) if (ecmProbForDigit(row.d, ecmAttempts) < 1 - Math.exp(-1) - 1e-9) return row.B1;
+    for (const row of ECM_TABLE) if (ecmRunsProb(row.d, ecmRuns) < 1 - Math.exp(-1) - 1e-9) return row.B1;
     return ECM_TABLE[ECM_TABLE.length - 1].B1;
   })();
   // The usual next B1: 5× the previous run. A FIRST run follows GMP-ECM's recipe
@@ -13896,21 +14266,24 @@ function recommendNextRun(digits, attempts, provenDigits) {
   // has barely searched there. bestD is the level actually contributing most, so
   // that is what gets named.
   const pm1Reason = (method, prior, newB1, res) => {
-    const reach = pm1ToDigits(newB1, pm1DefaultB2(newB1), method);
+    const reach = pm1ToDigits(newB1, pmDefaultB2(method, newB1), method);
     const sign  = method === 'P-1' ? 'p−1' : 'p+1';
     const lead  = prior
       ? 'Already run at B1=' + fmtB1(prior.b1) + '. Raising it to ' + fmtB1(newB1) + ' covers strictly more ' + sign + ' values.'
       : 'A single ' + method + ' run is quick and catches primes where ' + sign + ' is smooth — a class ECM can miss.';
     if (!res || res.bestD == null) return lead;
+    // Named as the band it is: the level's sizes run from its bottom (the sieve depth,
+    // for the lowest) to five digits up, and the coverage quoted is ECM's across them.
     const cov = Math.round((res.bestEcmCov || 0) * 100);
-    const where = 'Most of its value here is around ' + res.bestD + ' digits'
+    const lo = Math.round(bandBottom(res.bestD, provenDigits)), hi = Math.round(bandTop(res.bestD, digits));
+    const where = 'Most of its value here is in factors of ' + lo + ' to ' + hi + ' digits'
       + (cov < 95 ? ', where ECM has searched only ' + cov + '%.' : '.');
     // The "but that range is already covered" clause has to be gated on the reach
     // range ACTUALLY being covered, not merely on it differing from bestD. Gating on
     // distance alone told a fresh number with no ECM history that its best range was
     // already covered — the exact opposite of the truth.
     let reachCovered = 0;
-    if (reach) { try { reachCovered = ecmProbForDigit(reach, ecmAttempts); } catch(e) { logSwallowed('pm1Reason/reachCov', e); } }
+    if (reach) { try { reachCovered = ecmRunsProb(reach, ecmRuns); } catch(e) { logSwallowed('pm1Reason/reachCov', e); } }
     const reachTxt = !reach ? ''
       : (Math.abs(reach - res.bestD) >= 5 && reachCovered > 0.9)
         ? ' It is strongest at ~' + reach + ' digits, but that range is already exhausted.'
@@ -13936,7 +14309,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
       pmRuns.push({
         method: 'P-1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, cpuTime: p1cost,
         ...(from ? { resumeFrom: from } : {}),
-        _run: { method: 'P-1', b1: newB1, b2: pm1DefaultB2(newB1) },
+        _run: { method: 'P-1', b1: newB1, b2: pmDefaultB2('P-1', newB1) },
         _why: (res) => pm1Reason('P-1', state0.pm, newB1, res)
           + (priorP1 ? ' One level up, as GMP-ECM advises for P-1.' : ' Near 10× the ECM bound of the level this number is at, as GMP-ECM advises.' + heldNote(0, newB1, 'P-1'))
           + (from ? ' Stage 1 continues from the ' + fmtB1(from) + ' already done and kept, so only the rest is paid.' : ''),
@@ -13951,7 +14324,7 @@ function recommendNextRun(digits, attempts, provenDigits) {
     if (newB1 && pp1cost <= PM1_MAX_RUN_SEC) {
       pmRuns.push({
         method: 'P+1', b1: fmtB1(newB1), b2: 'auto', rawB1: newB1, rawB2: null, curves: null, rawCurves: 0, cpuTime: pp1cost,
-        _run: { method: 'P+1', b1: newB1, b2: pm1DefaultB2(newB1) },
+        _run: { method: 'P+1', b1: newB1, b2: pmDefaultB2('P+1', newB1) },
         _why: (res) => pm1Reason('P+1', state0.pp, newB1, res)
           + (priorPp1 ? '' : ' Near 5× the ECM bound of the level this number is at, as GMP-ECM advises.')
           + heldNote(priorPp1 && priorPp1.b1, newB1, 'P+1'),
@@ -14295,11 +14668,12 @@ function buildECMSection(n, e) {
       const probsFor = (a) => {
         if (a.method === 'ECM' && a.b1) {
           const b1v = parseB1(a.b1), cv = parseInt(a.curves) || 1, I = a.I ? parseFloat(a.I) : 0;
+          const s2 = ecmRunStage2(b1v, a.b2 ? parseB1(a.b2) : 0, digits);      // as ecmProbForDigit
           return { target: b1ToDigits(a.b1) + 'd',
-                   p: levelCols.map(d => I > 0 ? ecmProbabilityWithI(d, b1v, cv, I) : ecmProbability(d, cv, b1v)) };
+                   p: levelCols.map(d => I > 0 ? ecmProbabilityWithI(d, b1v, cv, I, s2.big) : ecmProbability(d, cv, b1v, s2.big, s2.B2)) };
         }
         if ((a.method === 'P-1' || a.method === 'P+1') && a.b1 && digits) {
-          const b1v = parseB1(a.b1), b2v = a.b2 ? parseB1(a.b2) : pm1DefaultB2(b1v);   // as bestPm1Prob
+          const b1v = parseB1(a.b1), b2v = a.b2 ? parseB1(a.b2) : pmDefaultB2(a.method, b1v);   // as bestPm1Prob
           const lvl = pm1ToDigits(a.b1, a.b2, a.method);
           return { target: lvl === null ? '&lt;10d' : lvl + 'd',
                    p: levelCols.map(d => pm1Probability(d, b1v, b2v, a.method)) };
@@ -14564,7 +14938,7 @@ function buildECMSection(n, e) {
         // i.e. that the find completes the number. For a huge cofactor it reads ~0% and
         // says so plainly: that entry is about contributing factors, not finishing.
         const cleared = Math.max(
-          confidentlyCleared(parseInt(rec.rawCurves || rec.curves) || 0, rec.rawB1 || 0),
+          confidentlyCleared(parseInt(rec.rawCurves || rec.curves) || 0, rec.rawB1 || 0, undefined, ecmBigNumber(digits)),
           sieveDepthDigits(n));
         const fin = completionOdds(digits, rec.targetDigits || 0, cleared);
         return { rec, rank: i, eff, fin, gain: recGain(rec) };
@@ -16477,7 +16851,7 @@ function computeCostToFinish(entry, digits, attempts) {
     if (d > Math.floor(digits / 2)) break;   // a factor larger than half the digits cannot be the smallest
     let have = 0;
     try {
-      const haveEcm = ecmProbForDigit(d, ecmAtt);
+      const haveEcm = ecmProbForDigit(d, ecmAtt, digits);
       const havePm1 = pm1Att.length ? bestPm1Prob(d, pm1Att) : 0;
       // Independent events, so combine as 1 − (1−a)(1−b) — the same rule the
       // recommendation engine uses when it nets out the other method's coverage.
@@ -16491,7 +16865,7 @@ function computeCostToFinish(entry, digits, attempts) {
     // against that would be unreachable code standing in for the real guarantee,
     // which is the combination rule itself.
     const b1 = ecmTableB1(d);
-    const need = (target) => Math.max(0, curvesForProb(d, target) - curvesForProb(d, have));
+    const need = (target) => Math.max(0, curvesForProb(d, target, ecmBigNumber(digits)) - curvesForProb(d, have, ecmBigNumber(digits)));
     // Two targets: 63% — the standard ECM curve count, one expected find if the
     // factor exists — and 95%, near-certainty. They replaced 90% and 99%.
     const nLo = need(COST_TARGET_LO), nHi = need(COST_TARGET_HI);
