@@ -10709,9 +10709,11 @@ function recordEcmFactor(entry, factorStr, method, opts) {
   // field (which only remembers the most recent writer), this survives FactorDB
   // later touching the same entry — which is exactly the ambiguity that kept the
   // yield report approximate.
-  // Recorded by the method that found it: 'p' for a P-1 or P+1 run, 'e' for ECM.
-  // Every log find used to be 'e', so a factor a P-1 run found was labelled "your ECM".
-  const code = (method === 'P-1' || method === 'P+1') ? 'p' : 'e';
+  // Recorded by the method that found it: 'p' for a P-1 run, 'q' for a P+1 run (since
+  // 26 Dec 2026; before that both were 'p', and the yield report tells those apart by
+  // the run log), 'e' for ECM. Every log find used to be 'e', so a factor a P-1 run
+  // found was labelled "your ECM".
+  const code = method === 'P-1' ? 'p' : method === 'P+1' ? 'q' : 'e';
   try { recordDiscovery(n, factorStr, code); } catch(e) { logSwallowed('recordEcmFactor/history', e); }
 
   // Log to changelog data layer (panel removed, but sync payload still carries it).
@@ -11369,8 +11371,8 @@ function ecmRunStats(mode, limit) {
   try {
     for (const r of loadHistory()) {
       if (!Array.isArray(r) || r.length < 4) continue;
-      // Finds by your own work: ECM ('e'), P±1 ('p'), or added by hand ('m').
-      if (r[3] !== 'e' && r[3] !== 'p' && r[3] !== 'm') continue;
+      // Finds by your own work: ECM ('e'), P-1 ('p'), P+1 ('q'), or added by hand ('m').
+      if (r[3] !== 'e' && r[3] !== 'p' && r[3] !== 'q' && r[3] !== 'm') continue;
       finds.set(r[0], (finds.get(r[0]) || 0) + 1);
     }
   } catch (e) { logSwallowed('runStats/finds', e); }
@@ -11530,7 +11532,10 @@ function computeYieldByLevel() {
   const stats = {};
   for (const d of levels) stats[d] = { d, curves: 0, cpuSec: 0, runs: 0, finds: 0,
                                        tCurves: 0, tCpuSec: 0, tRuns: 0 };
+  // P-1 and P+1 each have their own row (one row for both hid that P+1 finds far less per hour).
   const pm1 = { curves: 0, cpuSec: 0, runs: 0, finds: 0, tCurves: 0, tCpuSec: 0, tRuns: 0 };
+  const pp1 = { curves: 0, cpuSec: 0, runs: 0, finds: 0, tCurves: 0, tCpuSec: 0, tRuns: 0 };
+  const pmRunsByN = new Map();   // n -> the P-1/P+1 runs on it, with dates: to tell an older 'p' find's method
   const startDate = historyStartDate();
   // Runs with no date at all cannot be placed in time. They are counted so the
   // report can say WHY the "since tracking began" columns look empty, instead of
@@ -11574,8 +11579,11 @@ function computeYieldByLevel() {
       const tracked = isTracked(a);
       if (!(a && (a.lastRun || a.date))) undatedRuns++;
       if (a.method === 'P-1' || a.method === 'P+1') {
-        pm1.runs++; pm1.cpuSec += sec;
-        if (tracked) { pm1.tRuns++; pm1.tCpuSec += sec; }
+        const P = a.method === 'P-1' ? pm1 : pp1;
+        P.runs++; P.cpuSec += sec;
+        if (tracked) { P.tRuns++; P.tCpuSec += sec; }
+        if (!pmRunsByN.has(parseInt(nStr))) pmRunsByN.set(parseInt(nStr), []);
+        pmRunsByN.get(parseInt(nStr)).push({ method: a.method, date: a.lastRun || a.date || null });
         continue;
       }
       const lvl = b1ToDigits(a.b1);
@@ -11668,7 +11676,7 @@ function computeYieldByLevel() {
     if (!Array.isArray(r) || r.length < 5) continue;
     const [hn, ts, dig, src] = r;
     if (src === 'f') { fdbFinds++; continue; }   // FactorDB's, not ours — not our yield
-    if (src !== 'e' && src !== 'm' && src !== 's' && src !== 'p') continue;
+    if (src !== 'e' && src !== 'm' && src !== 's' && src !== 'p' && src !== 'q') continue;
     totalFinds++;
     ownByN.set(hn, (ownByN.get(hn) || 0) + 1);
     const sizeBucket = bucketForDigits(dig);
@@ -11677,14 +11685,22 @@ function computeYieldByLevel() {
     // A P±1 find says so itself: the log import has recorded them as 'p' since it
     // learned to tell (older ones are 'e', told apart by the run log just below).
     // Skipping 'p' left the report's P±1 row short of every find since then.
-    if (src === 'p') { pm1.finds++; continue; }
+    const findDate = ts ? new Date(ts * 1000).toISOString().slice(0, 10) : '9999-12-31';
+    // Which of P-1 and P+1: 'q' says P+1; 'p' said either until 26 Dec 2026, so for a
+    // 'p' the latest P-1/P+1 run on that number on or before the find decides (the
+    // same rule findLevel uses for ECM); with nothing to go on, P-1.
+    const pmMethod = () => { const runs = pmRunsByN.get(hn) || []; const dated = runs.filter(r => r.date && r.date <= findDate);
+      const pool = dated.length ? dated : runs; if (!pool.length) return 'P-1';
+      let best = pool[0]; for (const r of pool) if ((r.date || '') > (best.date || '')) best = r;
+      return pool.some(r => r !== best && r.date === best.date && r.method !== best.method) ? 'P-1' : best.method; };
+    if (src === 'q') { pp1.finds++; continue; }
+    if (src === 'p') { (pmMethod() === 'P+1' ? pp1 : pm1).finds++; continue; }
     const att = (ecmD[String(hn)] || []);
     const hadEcm = att.some(a => a.method === 'ECM');
     const hadPm1 = att.some(a => a.method === 'P-1' || a.method === 'P+1');
-    // Credit P±1 when this number only ever saw P±1 runs.
-    if (!hadEcm && hadPm1) { pm1.finds++; continue; }
+    // Credit P-1 or P+1 when this number only ever saw such runs.
+    if (!hadEcm && hadPm1) { (pmMethod() === 'P+1' ? pp1 : pm1).finds++; continue; }
     if (!hadEcm && !hadPm1) { unattributed++; continue; } // no run log explains it
-    const findDate = ts ? new Date(ts * 1000).toISOString().slice(0, 10) : '9999-12-31';
     const lvl = findLevel(hn, findDate);
     if (lvl == null) { unattributed++; continue; }
     stats[lvl].finds++;
@@ -11722,7 +11738,7 @@ function computeYieldByLevel() {
     sieve = withRate({ runs: sc.entries, curves: 0, cpuSec: sc.measuredSec + (sc.estSec || 0), tRuns: sc.tEntries, tCurves: 0,
       tCpuSec: sc.tMeasuredSec + (sc.estSec || 0), finds: sieveFinds.finds, estSec: sc.estSec, timedRuns: sc.timedRuns });
   } catch (err) { logSwallowed('yield/sieve', err); }
-  return { levels: levels.map(d => withRate(stats[d])), pm1: withRate(pm1), sieve,
+  return { levels: levels.map(d => withRate(stats[d])), pm1: withRate(pm1), pp1: withRate(pp1), sieve,
            totalFinds, unattributed, sieveFinds: sieveFinds.finds, findSizes,
            fdbFinds, preHistory, historyCount: hist.length,
            startDate, trackingStarted: historyStartTs(), undatedRuns,
@@ -13025,7 +13041,7 @@ function openModal(n, loaded) {
       const onFdb = !fdbLacks.includes(f);
       // 'm' is a factor added by hand. It was labelled "your P±1", though the manual
       // add is the only path that records it; P±1 finds from logs are 'p'.
-      const foundBy = prov === 'e' ? 'your ECM' : prov === 'p' ? 'your P±1' : prov === 'm' ? 'you (added by hand)'
+      const foundBy = prov === 'e' ? 'your ECM' : prov === 'p' ? 'your P-1' : prov === 'q' ? 'your P+1' : prov === 'm' ? 'you (added by hand)'
                     : prov === 's' ? 'your small-prime sieve' : prov === 'f' ? 'FactorDB' : 'before tracking began';
       // The date, and what it means. For your own finds it is when you found it. For a
       // factor that came FROM FactorDB it is when your check first saw it there — not
@@ -16839,13 +16855,49 @@ const CHART_VIEWS = [
   ['stands', 'Where it stands', 'Factors below this size are ruled out (digits) — by the sieve, ECM, P-1 and P+1 together. Fully factored entries sit in the band at the top.'],
   ['left',   'What is left',    'Digits of the composite part still to factor — log scale. Fully factored entries are not shown.'],
   ['done',   'Work done',       'CPU time already spent on the entry, all methods — log scale, hours. Entries without a timed run are not shown.'],
-  ['ahead',  'Work ahead',      'CPU time of the plan\'s next run for the entry — log scale, hours; the colour is its method.'],
+  ['ahead',  'Work ahead',      'CPU time of the plan\'s next run for the entry — log scale, hours. Square: ECM, ring: P-1, triangle: P+1.'],
+  ['value',  'Best value',      'What the plan\'s next run is worth: odds gained per core-hour — log scale. The highest dots are where an hour buys the most.'],
+  ['last',   'Last run',        'Days since the entry was last worked on. Entries never run sit in the band at the top.'],
 ];
-let _chartView = 'stands', _chartPts = [], _chartGeom = null;
+// Marks tell the kinds apart without colour (the owner is colour-blind): a filled
+// square, a ring, a triangle; and the colours are Okabe-Ito's sky blue and orange with
+// near-white, which read apart under every kind of colour vision.
+const CHART_MARK = { ECM: 'sq', 'P-1': 'ci', 'P+1': 'tr' }, CHART_COL = { ECM: '#56b4e9', 'P-1': '#e69f00', 'P+1': '#f0f0f0' };
+function chartMark(ctx, m, x, y) {
+  if (m === 'ci') { ctx.beginPath(); ctx.arc(x, y, 2.2, 0, 2 * Math.PI); ctx.stroke(); }
+  else if (m === 'x') { ctx.beginPath(); ctx.moveTo(x - 2.5, y - 2.5); ctx.lineTo(x + 2.5, y + 2.5); ctx.moveTo(x + 2.5, y - 2.5); ctx.lineTo(x - 2.5, y + 2.5); ctx.stroke(); }
+  else if (m === 'tr') { ctx.beginPath(); ctx.moveTo(x, y - 2.8); ctx.lineTo(x + 2.6, y + 1.8); ctx.lineTo(x - 2.6, y + 1.8); ctx.closePath(); ctx.fill(); }
+  else ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+}
+let _chartView = 'stands', _chartPts = [], _chartGeom = null, _chartAgo = 0, _chartDate = '';   // _chartDate: a day picked in the calendar ('' = none)
+// "Compare with": the same picture as it stood some days ago, rebuilt from the dates the
+// data carries — runs by their first date (a run extended since keeps all its curves, so
+// the past reads a little ahead of where it was), factors by the history's find times,
+// the size left by the factors known then. Crosses are then, squares are now. Only the
+// three views that describe the data have a past; the plan views do not.
+const CHART_AGO = [[0, 'now only'], [1, 'a day ago'], [7, 'a week ago'], [30, 'a month ago'], [365, 'a year ago']];
+function chartStateAt(e, att, cutoff) {       // cutoff: 'YYYY-MM-DD'; returns { att, factors, full, digits } as of then
+  const then = (att || []).filter(a => { const d = a.date || a.lastRun || ''; return !d || d <= cutoff; });
+  const h = _chartHist || (_chartHist = (() => { const m = new Map(); for (const r of loadHistory()) if (Array.isArray(r) && r.length >= 5) m.set(r[0] + '|' + r[4], r[1]); return m; })());
+  const cutTs = Date.parse(cutoff + 'T23:59:59Z') / 1000;
+  const factors = (e.factors || []).filter(f => { const base = _factorBase(f); const ts = h.get(e.n + '|' + _hashStr(base)); return !(ts > cutTs); });
+  const gone = (e.factors || []).length - factors.length;
+  const full = e.status === 'full' && gone === 0;
+  let digits = null;
+  if (!full) { const len = entryDigits(e); if (len) { let lg = 0; for (const f of factors) { const [b, x] = String(f).split('^'); const bb = String(b); lg += (Math.log10(Number(bb.slice(0, 15))) + bb.length - Math.min(15, bb.length)) * (parseInt(x) || 1); } digits = Math.max(1, Math.round(len - lg)); } }
+  return { att: then, factors, full, digits, gone };
+}
+let _chartHist = null;
+function chartLevelAt(e, digits, att, sd) {
+  let covered = 0;
+  for (const r of computeCostToFinish(e, digits, att)) if (r.have >= COST_TARGET_LO || (sd > 0 && r.d <= sd)) covered = Math.max(covered, r.d);
+  return covered;
+}
 function showCharts() {
   const tabs = CHART_VIEWS.map(([id, label]) =>
     '<button class="filter-btn' + (id === _chartView ? ' active' : '') + '" data-chart="' + id + '" onclick="setChartView(\'' + id + '\')">' + label + '</button>').join(' ');
   showDialogHtml('Charts', '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' + tabs + '</div>'
+    + '<div id="chartAgoRow" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:12px;color:var(--text-dim)">Compare with: ' + CHART_AGO.map(([d, label]) => '<button class="filter-btn' + (d === _chartAgo ? ' active' : '') + '" data-ago="' + d + '" onclick="setChartAgo(' + d + ')">' + label + '</button>').join(' ') + ' <label style="margin-left:6px">or a date: <input type="date" id="chartDate" value="' + _chartDate + '" max="' + new Date().toISOString().slice(0, 10) + '" onchange="setChartDate(this.value)" style="background:var(--surface2);color:var(--text);border:1px solid var(--border2);padding:2px 4px;font:inherit"></label></div>'
     + '<div id="chartNote" style="font-size:12px;color:var(--text-dim);margin-bottom:6px"></div>'
     + '<canvas id="chartCanvas" width="680" height="380" style="width:100%;max-width:680px;display:block;background:var(--bg);border:1px solid var(--border)"></canvas>'
     + '<div id="chartHover" style="font-family:\'IBM Plex Mono\',monospace;font-size:12px;color:var(--text);min-height:18px;margin-top:6px">&nbsp;</div>'
@@ -16853,9 +16905,14 @@ function showCharts() {
   const cv = document.getElementById('chartCanvas');
   cv.onmousemove = chartHover; cv.onmouseleave = () => { document.getElementById('chartHover').innerHTML = '&nbsp;'; };
   cv.onclick = (ev) => { const p = chartNearest(ev); if (p) openModal(p.n); };
-  drawChart();
+  _chartHist = null;
+  setChartView(_chartView);
 }
-function setChartView(id) { _chartView = id; document.querySelectorAll('[data-chart]').forEach(b => b.classList.toggle('active', b.dataset.chart === id)); drawChart(); }
+function setChartView(id) { _chartView = id; document.querySelectorAll('[data-chart]').forEach(b => b.classList.toggle('active', b.dataset.chart === id)); const row = document.getElementById('chartAgoRow'); if (row) row.style.display = id === 'stands' || id === 'left' || id === 'done' ? '' : 'none'; drawChart(); }
+function setChartAgo(d) { _chartAgo = d; _chartDate = ''; _chartHist = null; const inp = document.getElementById('chartDate'); if (inp) inp.value = ''; document.querySelectorAll('[data-ago]').forEach(b => b.classList.toggle('active', +b.dataset.ago === d)); drawChart(); }
+function setChartDate(v) { _chartDate = /^\d{4}-\d{2}-\d{2}$/.test(v) && v < new Date().toISOString().slice(0, 10) ? v : ''; _chartAgo = 0; _chartHist = null; const inp = document.getElementById('chartDate'); if (inp && inp.value !== _chartDate) inp.value = _chartDate; document.querySelectorAll('[data-ago]').forEach(b => b.classList.toggle('active', !_chartDate && +b.dataset.ago === 0)); drawChart(); }
+function chartCutoff() { return _chartDate || (_chartAgo ? new Date(Date.now() - _chartAgo * 86400000).toISOString().slice(0, 10) : null); }
+function chartAgoLabel() { return _chartDate ? 'on ' + _chartDate : (CHART_AGO.find(x => x[0] === _chartAgo) || ['', ''])[1]; }
 function chartRange() {
   const lo = parseInt(document.getElementById('minNInput').value) || 0, hi = parseInt(document.getElementById('maxNInput').value) || Infinity;
   return allEntries.filter(e => e.n >= lo && e.n <= hi);
@@ -16864,30 +16921,44 @@ function chartRange() {
 // unit (digits, or hours); the log views take their logs when drawn.
 async function chartPoints(view) {
   const ecm = loadECM(), out = [], css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
-  const GREEN = col('--green'), BLUE = col('--accent'), GREY = col('--text-muted'), ORANGE = col('--orange'), PURPLE = col('--purple');
+  const GREEN = col('--green'), BLUE = CHART_COL.ECM, GREY = col('--text-muted');
   const ents = chartRange();
+  const cutoff = (view === 'stands' || view === 'left' || view === 'done') ? chartCutoff() : null, ago = cutoff ? 1 : 0;
+  const since = ago ? ' since ' + cutoff : '';
   let summary = '';
   if (view === 'stands') {
-    let full = 0, touched = 0, bare = 0;
+    let full = 0, touched = 0, bare = 0, fullThen = 0, raised = 0;
     for (const e of ents) {
-      if (e.status === 'full') { full++; out.push({ n: e.n, y: -1, c: GREEN, t: 'E(' + e.n + '): fully factored' }); continue; }
-      const d = getCofactorDigits(e); if (!d) continue;
       const att = ecm[String(e.n)] || [], sd = sieveDepthDigits(e.n);
+      let past = null;
+      if (cutoff) { const st = chartStateAt(e, att, cutoff); if (st.full) fullThen++; past = st.full ? -1 : st.digits ? chartLevelAt(e, st.digits, st.att, sd) : null; }
+      if (e.status === 'full') { full++; out.push({ n: e.n, y: -1, c: GREEN, t: 'E(' + e.n + '): fully factored' }); if (past != null && past >= 0) out.push({ n: e.n, y: past, c: GREY, m: 'x', past: true }); continue; }
+      const d = getCofactorDigits(e); if (!d) continue;
       const cov = coveredTo(e, d, att, sd);
       if (att.length) touched++; else bare++;
-      out.push({ n: e.n, y: cov, c: att.length ? BLUE : GREY, t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left, no factor below ' + cov + ' digits' + (att.length ? ' (' + att.length + ' runs)' : ' (sieve only)') });
+      if (past != null && past !== cov) { raised++; out.push({ n: e.n, y: past, c: GREY, m: 'x', past: true }); }
+      out.push({ n: e.n, y: cov, c: att.length ? BLUE : GREY, m: att.length ? 'sq' : 'ci', t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left, no factor below ' + cov + ' digits' + (att.length ? ' (' + att.length + ' runs)' : ' (sieve only)') + (past != null && past !== cov ? ' — was ' + past + ' ' + chartAgoLabel() : '') });
     }
-    summary = full.toLocaleString() + ' fully factored, ' + touched.toLocaleString() + ' with runs, ' + bare.toLocaleString() + ' sieved only.';
+    summary = full.toLocaleString() + ' fully factored, ' + touched.toLocaleString() + ' with runs (squares), ' + bare.toLocaleString() + ' sieved only (rings).'
+      + (cutoff ? ' Since ' + cutoff + ': ' + (full - fullThen) + ' more fully factored, ' + raised + ' entries cleared deeper (crosses mark where they stood).' : '');
   } else if (view === 'left') {
-    let tot = 0, big = 0;
-    for (const e of ents) { if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue; tot++; big = Math.max(big, d);
-      out.push({ n: e.n, y: d, c: (e.factors || []).length ? BLUE : GREY, t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left' + ((e.factors || []).length ? ', ' + e.factors.length + ' factors known' : ', no factor known') }); }
-    summary = tot.toLocaleString() + ' entries still to factor; the largest has ' + big.toLocaleString() + ' digits. Blue: some factors known; grey: none.';
+    let tot = 0, big = 0, shrunk = 0, gone = 0;
+    for (const e of ents) {
+      let st = null; if (cutoff) { st = chartStateAt(e, ecm[String(e.n)] || [], cutoff); }
+      if (e.status === 'full') { if (st && !st.full && st.digits) { gone++; out.push({ n: e.n, y: st.digits, c: GREY, m: 'x', past: true }); } continue; }
+      const d = getCofactorDigits(e); if (!d) continue; tot++; big = Math.max(big, d);
+      const was = st && st.digits && Math.abs(st.digits - d) > 1 ? st.digits : null; if (was) { shrunk++; out.push({ n: e.n, y: was, c: GREY, m: 'x', past: true }); }
+      out.push({ n: e.n, y: d, c: (e.factors || []).length ? BLUE : GREY, m: (e.factors || []).length ? 'sq' : 'ci', t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left' + ((e.factors || []).length ? ', ' + e.factors.length + ' factors known' : ', no factor known') + (was ? ' — was ' + was.toLocaleString() : '') }); }
+    summary = tot.toLocaleString() + ' entries still to factor; the largest has ' + big.toLocaleString() + ' digits. Squares: some factors known; rings: none.'
+      + (cutoff ? ' Since ' + cutoff + ': ' + shrunk + ' entries got smaller and ' + gone + ' were finished (crosses mark their size then).' : '');
   } else if (view === 'done') {
-    let sec = 0, k = 0;
+    let sec = 0, k = 0, secThen = 0;
     for (const e of ents) { const s = getTotalCpuForEntry(e); if (!(s > 0)) continue; k++; sec += s;
-      out.push({ n: e.n, y: s / 3600, c: e.status === 'full' ? GREEN : BLUE, t: 'E(' + e.n + '): ' + fmtCpuTime(s) + ' spent' + (e.status === 'full' ? ', fully factored' : '') }); }
-    summary = k.toLocaleString() + ' entries with timed runs, ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). Green: fully factored since.';
+      let was = null;
+      if (cutoff) { const st = chartStateAt(e, ecm[String(e.n)] || [], cutoff); const w = workingDigitsFor(e), dg = w ? w.digits : 0; let t = 0; for (const a of st.att) { const x = attemptCpuSeconds(a, dg); if (x) t += x; } secThen += t; if (t < s * 0.98) { was = t; if (t > 0) out.push({ n: e.n, y: t / 3600, c: GREY, m: 'x', past: true }); } }
+      out.push({ n: e.n, y: s / 3600, c: e.status === 'full' ? GREEN : BLUE, m: e.status === 'full' ? 'tr' : 'sq', t: 'E(' + e.n + '): ' + fmtCpuTime(s) + ' spent' + (e.status === 'full' ? ', fully factored' : '') + (was != null ? ' — ' + fmtCpuTime(s - was) + ' of it' + since : '') }); }
+    summary = k.toLocaleString() + ' entries with timed runs, ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). Triangles: fully factored since.'
+      + (cutoff ? ' Since ' + cutoff + ': ' + ((sec - secThen) / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours (crosses: where an entry stood then).' : '');
   } else if (view === 'ahead') {
     let sec = 0, k = 0, i = 0; const by = { ECM: 0, 'P-1': 0, 'P+1': 0 };
     const note = document.getElementById('chartNote');
@@ -16896,9 +16967,29 @@ async function chartPoints(view) {
       if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
       const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && recs[0]; if (!r || !(r.cpuTime > 0)) continue;
       k++; sec += r.cpuTime; by[r.method] = (by[r.method] || 0) + 1;
-      out.push({ n: e.n, y: r.cpuTime / 3600, c: r.method === 'ECM' ? BLUE : r.method === 'P-1' ? ORANGE : PURPLE, t: 'E(' + e.n + '): next ' + recLabel(r) + ', ~' + fmtCpuTime(r.cpuTime) + ', +' + Number(r.gain).toFixed(2) + '%' });
+      out.push({ n: e.n, y: r.cpuTime / 3600, c: CHART_COL[r.method] || BLUE, m: CHART_MARK[r.method], t: 'E(' + e.n + '): next ' + recLabel(r) + ', ~' + fmtCpuTime(r.cpuTime) + ', +' + Number(r.gain).toFixed(2) + '%' });
     }
-    summary = 'The next run of each of ' + k.toLocaleString() + ' entries: ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). ECM ' + by.ECM.toLocaleString() + ' (blue), P-1 ' + by['P-1'].toLocaleString() + ' (orange), P+1 ' + by['P+1'].toLocaleString() + ' (purple).';
+    summary = 'The next run of each of ' + k.toLocaleString() + ' entries: ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). ECM ' + by.ECM.toLocaleString() + ' (squares), P-1 ' + by['P-1'].toLocaleString() + ' (rings), P+1 ' + by['P+1'].toLocaleString() + ' (triangles).';
+  } else if (view === 'value') {
+    let k = 0, i = 0, top = null; const note = document.getElementById('chartNote');
+    for (const e of ents) {
+      if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue;
+      if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
+      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && recs[0]; if (!r || !(r.cpuTime > 0) || !(r.gain > 0)) continue;
+      const v = r.gain / (r.cpuTime / 3600); k++; if (!top || v > top.v) top = { v, n: e.n };
+      out.push({ n: e.n, y: v, c: CHART_COL[r.method] || BLUE, m: CHART_MARK[r.method], t: 'E(' + e.n + '): ' + recLabel(r) + ' — +' + Number(r.gain).toFixed(2) + '% for ' + fmtCpuTime(r.cpuTime) + ' = ' + v.toFixed(3) + '% per core-hour' });
+    }
+    summary = k.toLocaleString() + ' entries; the best buy is E(' + (top ? top.n : '?') + ') at ' + (top ? top.v.toFixed(2) : '?') + '% per core-hour. Squares ECM, rings P-1, triangles P+1.';
+  } else if (view === 'last') {
+    const today = Date.now() / 86400000; let never = 0, k = 0, old = 0;
+    for (const e of ents) {
+      if (e.status === 'full') continue; const att = ecm[String(e.n)] || [];
+      let last = ''; for (const a of att) { const w = a.lastRun || a.date || ''; if (w > last) last = w; }
+      if (!last) { never++; out.push({ n: e.n, y: -1, c: GREY, m: 'ci', t: 'E(' + e.n + '): never run' }); continue; }
+      const days = Math.max(0, today - Date.parse(last) / 86400000); k++; if (days > 90) old++;
+      out.push({ n: e.n, y: days, c: BLUE, m: 'sq', t: 'E(' + e.n + '): last run ' + last.slice(0, 10) + ', ' + Math.round(days) + ' days ago (' + att.length + ' runs)' });
+    }
+    summary = k.toLocaleString() + ' entries with a dated run, ' + old.toLocaleString() + ' of them untouched for over 90 days; ' + never.toLocaleString() + ' never run (the band at the top).';
   }
   return { pts: out, summary };
 }
@@ -16914,12 +17005,12 @@ async function drawChart() {
   const css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
   const ctx = cv.getContext('2d'), W = cv.width, H = cv.height, L = 58, R = 12, T = 14, B = 34;
   ctx.clearRect(0, 0, W, H);
-  const log = view !== 'stands';
+  const log = view !== 'stands' && view !== 'last';
   const ns = pts.map(p => p.n); let nMin = ns.length ? Math.min(...ns) : 0, nMax = ns.length ? Math.max(...ns) : 1; if (nMax === nMin) nMax = nMin + 1;
   const ys = pts.filter(p => p.y >= 0).map(p => log ? Math.log10(Math.max(p.y, 1e-3)) : p.y);
   let yMin = ys.length ? Math.min(...ys) : 0, yMax = ys.length ? Math.max(...ys) : 1;
-  if (view === 'stands') { yMin = 0; yMax = Math.max(yMax, 20) + 5; } else { yMin = Math.floor(yMin); yMax = Math.ceil(yMax); if (yMax === yMin) yMax = yMin + 1; }
-  const doneBand = view === 'stands' ? 22 : 0;                   // the fully factored band, above the scale
+  if (view === 'stands') { yMin = 0; yMax = Math.max(yMax, 20) + 5; } else if (view === 'last') { yMin = 0; yMax = Math.max(10, Math.ceil(yMax / 10) * 10); } else { yMin = Math.floor(yMin); yMax = Math.ceil(yMax); if (yMax === yMin) yMax = yMin + 1; }
+  const doneBand = view === 'stands' || view === 'last' ? 22 : 0;   // a band above the scale: fully factored, or never run
   const X = (n) => L + (n - nMin) / (nMax - nMin) * (W - L - R);
   const Y = (y) => H - B - (y - yMin) / (yMax - yMin) * (H - T - B - doneBand);
   _chartGeom = { X, Y, log, doneBand, T };
@@ -16933,12 +17024,19 @@ async function drawChart() {
   if (log) { for (let e = yMin; e <= yMax; e++) { const y = Y(e); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(e < 0 ? (Math.pow(10, e)).toString() : Math.pow(10, e).toLocaleString(), L - 7, y + 4); } }
   else { for (const v of niceTicks(yMin, yMax, 7)) { if (v > yMax) continue; const y = Y(v); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(String(v), L - 7, y + 4); } }
   ctx.save(); ctx.translate(14, (T + H - B) / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
-  ctx.fillText(view === 'stands' ? 'digits ruled out' : view === 'left' ? 'digits left' : 'CPU hours', 0, 0); ctx.restore();
-  if (doneBand) { ctx.fillStyle = col('--green-dim'); ctx.fillRect(L + 1, T, W - L - R - 1, doneBand - 4); ctx.fillStyle = col('--green'); ctx.textAlign = 'right'; ctx.fillText('fully factored', W - R - 6, T + 12); }
+  ctx.fillText(view === 'stands' ? 'digits ruled out' : view === 'left' ? 'digits left' : view === 'value' ? '% odds per core-hour' : view === 'last' ? 'days since the last run' : 'CPU hours', 0, 0); ctx.restore();
+  if (doneBand) { const never = view === 'last'; ctx.fillStyle = never ? col('--surface2') : col('--green-dim'); ctx.fillRect(L + 1, T, W - L - R - 1, doneBand - 4); ctx.fillStyle = never ? col('--text-dim') : col('--green'); ctx.textAlign = 'right'; ctx.fillText(never ? 'never run' : 'fully factored', W - R - 6, T + 12); }
+  // a legend of the marks, drawn in the chart, where a view has more than one kind
+  const legend = view === 'ahead' || view === 'value' ? [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]]
+    : view === 'stands' ? [['sq', 'has runs', CHART_COL.ECM], ['ci', 'sieve only', col('--text-muted')]] : view === 'left' ? [['sq', 'factors known', CHART_COL.ECM], ['ci', 'none known', col('--text-muted')]]
+    : view === 'done' ? [['sq', 'still open', CHART_COL.ECM], ['tr', 'fully factored', col('--green')]] : [];
+  if (pts.some(p => p.past)) legend.push(['x', chartAgoLabel(), col('--text-muted')]);
+  if (legend.length) { let lx = W - R - 8; ctx.textAlign = 'right'; ctx.lineWidth = 1.2;
+    for (const [m, name, c] of legend.slice().reverse()) { ctx.fillStyle = col('--text-dim'); ctx.fillText(name, lx, H - B - 8); lx -= ctx.measureText(name).width + 9; ctx.fillStyle = c; ctx.strokeStyle = c; chartMark(ctx, m, lx, H - B - 12); lx -= 14; } }
   // dots
-  for (const p of pts) {
+  for (const p of pts.filter(q => q.past).concat(pts.filter(q => !q.past))) {
     const x = X(p.n), y = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y);
-    ctx.fillStyle = p.c; ctx.globalAlpha = 0.75; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+    ctx.fillStyle = p.c; ctx.strokeStyle = p.c; ctx.lineWidth = 1.2; ctx.globalAlpha = p.past ? 0.9 : 0.8; chartMark(ctx, p.m, x, y);
   }
   ctx.globalAlpha = 1;
 }
@@ -16953,7 +17051,7 @@ function chartNearest(ev) {
   const rect = cv.getBoundingClientRect(), x = (ev.clientX - rect.left) * cv.width / rect.width, y = (ev.clientY - rect.top) * cv.height / rect.height;
   const { X, Y, log, doneBand, T } = _chartGeom;
   let best = null, bd = 144;
-  for (const p of _chartPts) { const px = X(p.n), py = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y); const d = (px - x) * (px - x) + (py - y) * (py - y); if (d < bd) { bd = d; best = p; } }
+  for (const p of _chartPts) { if (p.past) continue; const px = X(p.n), py = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y); const d = (px - x) * (px - x) + (py - y) * (py - y); if (d < bd) { bd = d; best = p; } }
   return best;
 }
 function chartHover(ev) { const p = chartNearest(ev); document.getElementById('chartHover').textContent = p ? p.t : ' '; }
@@ -17389,13 +17487,14 @@ function showYieldReport() {
     anyEffort = true;
     rows.push(mkRow('t' + L.d, L, false));
   }
-  if (y.pm1.runs || y.pm1.finds) rows.push(mkRow('P\u00b11', y.pm1, true));
+  if (y.pm1.runs || y.pm1.finds) rows.push(mkRow('P-1', y.pm1, true));
+  if (y.pp1 && (y.pp1.runs || y.pp1.finds)) rows.push(mkRow('P+1', y.pp1, true));
   const sv = y.sieve;
   if (sv && (sv.runs || sv.finds)) rows.push(mkRow('Sieve', sv, true));
 
   // Totals row — makes the all-time vs tracked split legible at a glance. The sieve
   // adds its CPU and finds; its RUNS are entries sieved, a different unit, so not there.
-  const sum = (f) => y.levels.reduce((s, L) => s + (L[f] || 0), 0) + (y.pm1[f] || 0)
+  const sum = (f) => y.levels.reduce((s, L) => s + (L[f] || 0), 0) + (y.pm1[f] || 0) + (y.pp1 ? (y.pp1[f] || 0) : 0)
     + (sv && f !== 'runs' && f !== 'tRuns' ? (sv[f] || 0) : 0);
   const totRow = `<tr style="border-top:2px solid var(--border2);font-weight:600">
       <td style="padding:6px 10px 4px 0">ALL</td>
@@ -17409,7 +17508,7 @@ function showYieldReport() {
       <td style="padding:6px 0 4px 8px;text-align:right">${sum('finds') > 0 ? fmtH(sum('tCpuSec') / sum('finds')) : '\u2014'}</td>
     </tr>`;
 
-  const body = !anyEffort && !y.pm1.runs
+  const body = !anyEffort && !y.pm1.runs && !(y.pp1 && y.pp1.runs)
     ? `<div class="modal-section" style="color:var(--text-muted)">No ECM runs recorded yet — import some results first.</div>`
     : `
     <div class="modal-section">
@@ -17487,10 +17586,6 @@ function showYieldReport() {
         an entry later cannot muddle it.</div>
       ${y.fdbFinds ? `<div>${y.fdbFinds} factor(s) came from FactorDB, not your runs — excluded.</div>` : ''}
       ${y.unattributed ? `<div class="yn-warn">${y.unattributed} of your find(s) are on numbers with no run log, so they have no level.</div>` : ''}
-      ${y.sieveFinds || (y.sieve && y.sieve.runs) ? `<div><b>Sieve.</b> RUNS is the entries sieved. Its CPU is measured by every sieve run
-        (${y.sieve && y.sieve.timedRuns ? y.sieve.timedRuns + ' so far' : 'none timed yet'}); sieving from before runs were timed is estimated
-        (~) from the depths recorded, at the speed the timed runs measured${y.sieve && y.sieve.estSec == null && y.sieve.runs ? ' — shown once a run has been timed' : ''}.
-        Its finds are kept out of the ECM levels, so they don't flatter whichever level shared the number.</div>` : ''}
       ${y.approxPricedRuns ? `<div class="yn-dim">${y.approxPricedRuns.toLocaleString()} run(s) are on entries now fully factored,
         whose cofactor is gone: they are priced on the full value — an upper bound, so those rows understate yield,
         never overstate it. Runs with a measured time are unaffected.</div>` : ''}
