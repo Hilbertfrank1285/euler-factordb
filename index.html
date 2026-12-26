@@ -716,6 +716,10 @@ body.values-loading [data-needs-values] { opacity: .45; cursor: progress; }
     title="Check every entry against itself — each factor must divide E(n), be prime and appear once, and the status must match what the factors prove — then fix what can be fixed safely. No network needed.">
     ⚕ Check data
   </button>
+  <button class="poll-btn" onclick="showCharts()" style="background:var(--surface2)"
+    title="Four pictures of the whole range, n along the bottom: how far each entry is cleared, how much is left to factor, the CPU time spent, and the work the plan asks for next">
+    📊 Charts
+  </button>
 
   <span class="bar-sep"></span>
   <span class="bar-label">Data</span>
@@ -16822,6 +16826,137 @@ async function _applySieveFindings() {
 }
 
 async function showSievePromptGuarded() { try { await showSievePrompt(); } catch(e) { polling = false; logSwallowed('sieve/ui', e); alert('Sieve failed: ' + e.message); } }
+
+// ── Charts: the whole range at a glance (26 Dec 2026) ───────────────────────────
+//
+// Four scatter plots, n along the x axis, one dot per entry, on a canvas (17,000 dots
+// as SVG elements would be slow to draw and to hover). Each is drawn from what the
+// page already knows: coveredTo for the level cleared, getCofactorDigits for the
+// size left, getTotalCpuForEntry for the time spent, planForEntry for the next run.
+// The plan view needs every entry's plan; those are cached and warmed in idle time,
+// but when they are not all there yet it computes them in slices, saying so.
+const CHART_VIEWS = [
+  ['stands', 'Where it stands', 'Factors below this size are ruled out (digits) — by the sieve, ECM, P-1 and P+1 together. Fully factored entries sit in the band at the top.'],
+  ['left',   'What is left',    'Digits of the composite part still to factor — log scale. Fully factored entries are not shown.'],
+  ['done',   'Work done',       'CPU time already spent on the entry, all methods — log scale, hours. Entries without a timed run are not shown.'],
+  ['ahead',  'Work ahead',      'CPU time of the plan\'s next run for the entry — log scale, hours; the colour is its method.'],
+];
+let _chartView = 'stands', _chartPts = [], _chartGeom = null;
+function showCharts() {
+  const tabs = CHART_VIEWS.map(([id, label]) =>
+    '<button class="filter-btn' + (id === _chartView ? ' active' : '') + '" data-chart="' + id + '" onclick="setChartView(\'' + id + '\')">' + label + '</button>').join(' ');
+  showDialogHtml('Charts', '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' + tabs + '</div>'
+    + '<div id="chartNote" style="font-size:12px;color:var(--text-dim);margin-bottom:6px"></div>'
+    + '<canvas id="chartCanvas" width="680" height="380" style="width:100%;max-width:680px;display:block;background:var(--bg);border:1px solid var(--border)"></canvas>'
+    + '<div id="chartHover" style="font-family:\'IBM Plex Mono\',monospace;font-size:12px;color:var(--text);min-height:18px;margin-top:6px">&nbsp;</div>'
+    + '<div id="chartSummary" style="font-size:12px;color:var(--text-dim);margin-top:4px"></div>');
+  const cv = document.getElementById('chartCanvas');
+  cv.onmousemove = chartHover; cv.onmouseleave = () => { document.getElementById('chartHover').innerHTML = '&nbsp;'; };
+  cv.onclick = (ev) => { const p = chartNearest(ev); if (p) openModal(p.n); };
+  drawChart();
+}
+function setChartView(id) { _chartView = id; document.querySelectorAll('[data-chart]').forEach(b => b.classList.toggle('active', b.dataset.chart === id)); drawChart(); }
+function chartRange() {
+  const lo = parseInt(document.getElementById('minNInput').value) || 0, hi = parseInt(document.getElementById('maxNInput').value) || Infinity;
+  return allEntries.filter(e => e.n >= lo && e.n <= hi);
+}
+// The points of a view: { n, y, c (colour), t (hover text) }. `y` is in the view's own
+// unit (digits, or hours); the log views take their logs when drawn.
+async function chartPoints(view) {
+  const ecm = loadECM(), out = [], css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
+  const GREEN = col('--green'), BLUE = col('--accent'), GREY = col('--text-muted'), ORANGE = col('--orange'), PURPLE = col('--purple');
+  const ents = chartRange();
+  let summary = '';
+  if (view === 'stands') {
+    let full = 0, touched = 0, bare = 0;
+    for (const e of ents) {
+      if (e.status === 'full') { full++; out.push({ n: e.n, y: -1, c: GREEN, t: 'E(' + e.n + '): fully factored' }); continue; }
+      const d = getCofactorDigits(e); if (!d) continue;
+      const att = ecm[String(e.n)] || [], sd = sieveDepthDigits(e.n);
+      const cov = coveredTo(e, d, att, sd);
+      if (att.length) touched++; else bare++;
+      out.push({ n: e.n, y: cov, c: att.length ? BLUE : GREY, t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left, no factor below ' + cov + ' digits' + (att.length ? ' (' + att.length + ' runs)' : ' (sieve only)') });
+    }
+    summary = full.toLocaleString() + ' fully factored, ' + touched.toLocaleString() + ' with runs, ' + bare.toLocaleString() + ' sieved only.';
+  } else if (view === 'left') {
+    let tot = 0, big = 0;
+    for (const e of ents) { if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue; tot++; big = Math.max(big, d);
+      out.push({ n: e.n, y: d, c: (e.factors || []).length ? BLUE : GREY, t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left' + ((e.factors || []).length ? ', ' + e.factors.length + ' factors known' : ', no factor known') }); }
+    summary = tot.toLocaleString() + ' entries still to factor; the largest has ' + big.toLocaleString() + ' digits. Blue: some factors known; grey: none.';
+  } else if (view === 'done') {
+    let sec = 0, k = 0;
+    for (const e of ents) { const s = getTotalCpuForEntry(e); if (!(s > 0)) continue; k++; sec += s;
+      out.push({ n: e.n, y: s / 3600, c: e.status === 'full' ? GREEN : BLUE, t: 'E(' + e.n + '): ' + fmtCpuTime(s) + ' spent' + (e.status === 'full' ? ', fully factored' : '') }); }
+    summary = k.toLocaleString() + ' entries with timed runs, ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). Green: fully factored since.';
+  } else if (view === 'ahead') {
+    let sec = 0, k = 0, i = 0; const by = { ECM: 0, 'P-1': 0, 'P+1': 0 };
+    const note = document.getElementById('chartNote');
+    for (const e of ents) {
+      if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue;
+      if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
+      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && recs[0]; if (!r || !(r.cpuTime > 0)) continue;
+      k++; sec += r.cpuTime; by[r.method] = (by[r.method] || 0) + 1;
+      out.push({ n: e.n, y: r.cpuTime / 3600, c: r.method === 'ECM' ? BLUE : r.method === 'P-1' ? ORANGE : PURPLE, t: 'E(' + e.n + '): next ' + recLabel(r) + ', ~' + fmtCpuTime(r.cpuTime) + ', +' + Number(r.gain).toFixed(2) + '%' });
+    }
+    summary = 'The next run of each of ' + k.toLocaleString() + ' entries: ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). ECM ' + by.ECM.toLocaleString() + ' (blue), P-1 ' + by['P-1'].toLocaleString() + ' (orange), P+1 ' + by['P+1'].toLocaleString() + ' (purple).';
+  }
+  return { pts: out, summary };
+}
+async function drawChart() {
+  const view = _chartView, cv = document.getElementById('chartCanvas'); if (!cv) return;
+  const def = CHART_VIEWS.find(v => v[0] === view);
+  document.getElementById('chartNote').textContent = def[2];
+  const { pts, summary } = await chartPoints(view);
+  if (_chartView !== view || !document.getElementById('chartCanvas')) return;      // the user moved on meanwhile
+  document.getElementById('chartNote').textContent = def[2];
+  document.getElementById('chartSummary').textContent = summary;
+  _chartPts = pts;
+  const css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
+  const ctx = cv.getContext('2d'), W = cv.width, H = cv.height, L = 58, R = 12, T = 14, B = 34;
+  ctx.clearRect(0, 0, W, H);
+  const log = view !== 'stands';
+  const ns = pts.map(p => p.n); let nMin = ns.length ? Math.min(...ns) : 0, nMax = ns.length ? Math.max(...ns) : 1; if (nMax === nMin) nMax = nMin + 1;
+  const ys = pts.filter(p => p.y >= 0).map(p => log ? Math.log10(Math.max(p.y, 1e-3)) : p.y);
+  let yMin = ys.length ? Math.min(...ys) : 0, yMax = ys.length ? Math.max(...ys) : 1;
+  if (view === 'stands') { yMin = 0; yMax = Math.max(yMax, 20) + 5; } else { yMin = Math.floor(yMin); yMax = Math.ceil(yMax); if (yMax === yMin) yMax = yMin + 1; }
+  const doneBand = view === 'stands' ? 22 : 0;                   // the fully factored band, above the scale
+  const X = (n) => L + (n - nMin) / (nMax - nMin) * (W - L - R);
+  const Y = (y) => H - B - (y - yMin) / (yMax - yMin) * (H - T - B - doneBand);
+  _chartGeom = { X, Y, log, doneBand, T };
+  // axes
+  ctx.strokeStyle = col('--border2'); ctx.fillStyle = col('--text-dim'); ctx.font = '11px IBM Plex Mono, monospace'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(L, T); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
+  const xt = niceTicks(nMin, nMax, 8);
+  ctx.textAlign = 'center'; for (const v of xt) { const x = X(v); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(v.toLocaleString(), x, H - B + 16); }
+  ctx.fillText('n', (L + W - R) / 2, H - 4);
+  ctx.textAlign = 'right';
+  if (log) { for (let e = yMin; e <= yMax; e++) { const y = Y(e); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(e < 0 ? (Math.pow(10, e)).toString() : Math.pow(10, e).toLocaleString(), L - 7, y + 4); } }
+  else { for (const v of niceTicks(yMin, yMax, 7)) { if (v > yMax) continue; const y = Y(v); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(String(v), L - 7, y + 4); } }
+  ctx.save(); ctx.translate(14, (T + H - B) / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
+  ctx.fillText(view === 'stands' ? 'digits ruled out' : view === 'left' ? 'digits left' : 'CPU hours', 0, 0); ctx.restore();
+  if (doneBand) { ctx.fillStyle = col('--green-dim'); ctx.fillRect(L + 1, T, W - L - R - 1, doneBand - 4); ctx.fillStyle = col('--green'); ctx.textAlign = 'right'; ctx.fillText('fully factored', W - R - 6, T + 12); }
+  // dots
+  for (const p of pts) {
+    const x = X(p.n), y = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y);
+    ctx.fillStyle = p.c; ctx.globalAlpha = 0.75; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+}
+function niceTicks(lo, hi, want) {
+  const span = hi - lo || 1, raw = span / want, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
+  const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag, out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(Math.round(v * 1e6) / 1e6);
+  return out;
+}
+function chartNearest(ev) {
+  const cv = document.getElementById('chartCanvas'); if (!cv || !_chartGeom || !_chartPts.length) return null;
+  const rect = cv.getBoundingClientRect(), x = (ev.clientX - rect.left) * cv.width / rect.width, y = (ev.clientY - rect.top) * cv.height / rect.height;
+  const { X, Y, log, doneBand, T } = _chartGeom;
+  let best = null, bd = 144;
+  for (const p of _chartPts) { const px = X(p.n), py = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y); const d = (px - x) * (px - x) + (py - y) * (py - y); if (d < bd) { bd = d; best = p; } }
+  return best;
+}
+function chartHover(ev) { const p = chartNearest(ev); document.getElementById('chartHover').textContent = p ? p.t : ' '; }
 
 // ── Cost to finish ───────────────────────────────────────────────────────────
 // The recommendation engine answers "what is the best next run?" — one step at a
