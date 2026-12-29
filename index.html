@@ -16857,8 +16857,30 @@ const CHART_VIEWS = [
   ['done',   'Work done',       'CPU time already spent on the entry, all methods — log scale, hours. Entries without a timed run are not shown.'],
   ['ahead',  'Work ahead',      'CPU time of the plan\'s next run for the entry — log scale, hours. Square: ECM, ring: P-1, triangle: P+1.'],
   ['value',  'Best value',      'What the plan\'s next run is worth: odds gained per core-hour — log scale. The highest dots are where an hour buys the most.'],
-  ['last',   'Last run',        'Days since the entry was last worked on. Entries never run sit in the band at the top.'],
+  ['last',   'Last run',        'Days since the entry was last worked on. Entries never run, or whose runs carry no date, sit in the band at the top.'],
+  ['finds',  'Finds per month', 'Factors your own work found each month — ECM, P-1, P+1, the sieve, by hand — with the running total as a line. FactorDB\'s are left out: the first month holds its whole initial load.'],
+  ['full',   'Finished over time', 'Entries fully factored, as a running count by the month their last factor was found.'],
+  ['sizes',  'Every find',      'Every factor your own work found: n against its size in digits, a mark per method. Hover for the date. FactorDB\'s are left out.'],
+  ['expect', 'Expected vs found', 'Per factor size: how many your runs since the history began should have found by the page\'s own odds (outline), and how many they did (filled). Factors FactorDB supplied first are taken out of the expectation.'],
+  ['level',  'Cost to a level', 'Core-hours to bring every entry, from the left, up to a level: running totals along n for 25, 30 and 35 digits.'],
+  ['finish', 'Closest to finished', 'If the next run finds a factor, the chance that completes the entry — log scale. The highest dots are the entries one find away.'],
+  ['times',  'Estimate vs real', 'Every timed run: real time over the page\'s estimate, by date — log scale, 1 is exact. A slow day or a badly priced kind of run stands out.'],
+  ['queued', 'On the server now', 'The runs of the batches still out, along n: hours each, a mark per method.'],
+  ['price',  'Price of a find',  'Core-hours spent per factor your own runs found, by month. A month without a find shows its hours above the top.'],
+  ['bought', 'Odds bought',      'Factors your runs should have found per 1,000 core-hours, by month — each run\'s odds over what earlier runs on the number already covered. Whether the planner\'s choices keep paying.'],
+  ['expm',   'Expected vs found by month', 'Per month: factors your runs should have found by the page\'s odds (outline) against the finds on record (filled). A month far under is a month something went wrong.'],
+  ['bands',  'By size class',    'Entries by digits left: factors found per 1,000 core-hours of your own runs (bars); hover for the hours and finds. Where the time gives the most.'],
+  ['frontier', 'Level vs size',  'Digits ruled out against digits left, one dot per entry. An entry far below its neighbours has been neglected.'],
+  ['runsper', 'Runs per entry',  'How many runs entries have had, split by whether a run of yours found a factor.'],
+  ['batches', 'Batches',         'Every batch exported: its runs, how much of it came back (filled), when it was made and when its results were imported.'],
+  ['pmlevel', 'P-1 and P+1 vs ECM level', 'Each entry\'s best P-1 (ring) and P+1 (triangle) bound against the level its ECM alone has cleared. Where P-1/P+1 lag or run ahead.'],
+  ['fsizes', 'Find sizes vs number size', 'Every factor your runs found: the size of the number against the size of the factor, a mark per method; the dotted line is the sieve.'],
+  ['nfact',  'Factors per finished entry', 'How many prime factors the fully factored entries have. A rough guide to how far a partly factored entry is from the end.'],
 ];
+const CHART_TIME_VIEWS = ['finds', 'full', 'times'], CHART_PLAN_VIEWS = ['ahead', 'value', 'finish', 'level'];
+const CHART_SRC = { e: ['ECM', 'sq'], p: ['P-1', 'ci'], q: ['P+1', 'tr'], s: ['sieve', 'x'], f: ['FactorDB', 'x'], m: ['by hand', 'x'] };
+const monthOf = (ts) => new Date(ts * 1000).toISOString().slice(0, 7), monthStart = (ym) => Date.parse(ym + '-01T00:00:00Z') / 1000;
+function monthsBetween(a, b) { const out = []; let [y, m] = a.split('-').map(Number); const [y2, m2] = b.split('-').map(Number); while (y < y2 || (y === y2 && m <= m2)) { out.push(y + '-' + String(m).padStart(2, '0')); if (++m > 12) { m = 1; y++; } } return out; }
 // Marks tell the kinds apart without colour (the owner is colour-blind): a filled
 // square, a ring, a triangle; and the colours are Okabe-Ito's sky blue and orange with
 // near-white, which read apart under every kind of colour vision.
@@ -16888,6 +16910,13 @@ function chartStateAt(e, att, cutoff) {       // cutoff: 'YYYY-MM-DD'; returns {
   return { att: then, factors, full, digits, gone };
 }
 let _chartHist = null;
+// "Runs": all, or one method alone. Each view reads it its own way — where it stands by
+// that method's runs and the sieve alone; the CPU spent on that method; the run of that
+// method among the three the plan lists (not only when it is the very next one); the
+// last run of that method. "What is left" is about the number, not the runs, and has no such choice.
+const CHART_METHODS = [['', 'all'], ['ECM', 'ECM'], ['P-1', 'P-1'], ['P+1', 'P+1']];
+let _chartMethod = '';
+function setChartMethod(m) { _chartMethod = CHART_METHODS.some(x => x[0] === m) ? m : ''; document.querySelectorAll('[data-method]').forEach(b => b.classList.toggle('active', b.dataset.method === _chartMethod)); drawChart(); }
 function chartLevelAt(e, digits, att, sd) {
   let covered = 0;
   for (const r of computeCostToFinish(e, digits, att)) if (r.have >= COST_TARGET_LO || (sd > 0 && r.d <= sd)) covered = Math.max(covered, r.d);
@@ -16898,17 +16927,18 @@ function showCharts() {
     '<button class="filter-btn' + (id === _chartView ? ' active' : '') + '" data-chart="' + id + '" onclick="setChartView(\'' + id + '\')">' + label + '</button>').join(' ');
   showDialogHtml('Charts', '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' + tabs + '</div>'
     + '<div id="chartAgoRow" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:12px;color:var(--text-dim)">Compare with: ' + CHART_AGO.map(([d, label]) => '<button class="filter-btn' + (d === _chartAgo ? ' active' : '') + '" data-ago="' + d + '" onclick="setChartAgo(' + d + ')">' + label + '</button>').join(' ') + ' <label style="margin-left:6px">or a date: <input type="date" id="chartDate" value="' + _chartDate + '" max="' + new Date().toISOString().slice(0, 10) + '" onchange="setChartDate(this.value)" style="background:var(--surface2);color:var(--text);border:1px solid var(--border2);padding:2px 4px;font:inherit"></label></div>'
+    + '<div id="chartMethodRow" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:12px;color:var(--text-dim)">Runs: ' + CHART_METHODS.map(([m, label]) => '<button class="filter-btn' + (m === _chartMethod ? ' active' : '') + '" data-method="' + m + '" onclick="setChartMethod(\'' + m + '\')">' + label + '</button>').join(' ') + '</div>'
     + '<div id="chartNote" style="font-size:12px;color:var(--text-dim);margin-bottom:6px"></div>'
     + '<canvas id="chartCanvas" width="680" height="380" style="width:100%;max-width:680px;display:block;background:var(--bg);border:1px solid var(--border)"></canvas>'
     + '<div id="chartHover" style="font-family:\'IBM Plex Mono\',monospace;font-size:12px;color:var(--text);min-height:18px;margin-top:6px">&nbsp;</div>'
     + '<div id="chartSummary" style="font-size:12px;color:var(--text-dim);margin-top:4px"></div>');
   const cv = document.getElementById('chartCanvas');
   cv.onmousemove = chartHover; cv.onmouseleave = () => { document.getElementById('chartHover').innerHTML = '&nbsp;'; };
-  cv.onclick = (ev) => { const p = chartNearest(ev); if (p) openModal(p.n); };
+  cv.onclick = (ev) => { const p = chartNearest(ev); if (p && p.n != null) openModal(p.n); };
   _chartHist = null;
   setChartView(_chartView);
 }
-function setChartView(id) { _chartView = id; document.querySelectorAll('[data-chart]').forEach(b => b.classList.toggle('active', b.dataset.chart === id)); const row = document.getElementById('chartAgoRow'); if (row) row.style.display = id === 'stands' || id === 'left' || id === 'done' ? '' : 'none'; drawChart(); }
+function setChartView(id) { _chartView = id; document.querySelectorAll('[data-chart]').forEach(b => b.classList.toggle('active', b.dataset.chart === id)); const row = document.getElementById('chartAgoRow'); if (row) row.style.display = id === 'stands' || id === 'left' || id === 'done' ? '' : 'none'; const mr = document.getElementById('chartMethodRow'); if (mr) mr.style.display = ['left', 'full', 'expect', 'level', 'finish', 'bands', 'frontier', 'runsper', 'batches', 'pmlevel', 'nfact'].includes(id) ? 'none' : ''; drawChart(); }
 function setChartAgo(d) { _chartAgo = d; _chartDate = ''; _chartHist = null; const inp = document.getElementById('chartDate'); if (inp) inp.value = ''; document.querySelectorAll('[data-ago]').forEach(b => b.classList.toggle('active', +b.dataset.ago === d)); drawChart(); }
 function setChartDate(v) { _chartDate = /^\d{4}-\d{2}-\d{2}$/.test(v) && v < new Date().toISOString().slice(0, 10) ? v : ''; _chartAgo = 0; _chartHist = null; const inp = document.getElementById('chartDate'); if (inp && inp.value !== _chartDate) inp.value = _chartDate; document.querySelectorAll('[data-ago]').forEach(b => b.classList.toggle('active', !_chartDate && +b.dataset.ago === 0)); drawChart(); }
 function chartCutoff() { return _chartDate || (_chartAgo ? new Date(Date.now() - _chartAgo * 86400000).toISOString().slice(0, 10) : null); }
@@ -16925,21 +16955,24 @@ async function chartPoints(view) {
   const ents = chartRange();
   const cutoff = (view === 'stands' || view === 'left' || view === 'done') ? chartCutoff() : null, ago = cutoff ? 1 : 0;
   const since = ago ? ' since ' + cutoff : '';
+  const M = view === 'left' ? '' : _chartMethod, only = (att) => M ? att.filter(a => a.method === M) : att;
+  const cpuOf = (e, att) => { const w = workingDigitsFor(e), dg = w ? w.digits : 0; let t = 0; for (const a of att) { const x = attemptCpuSeconds(a, dg); if (x) t += x; } return t; };
+  const hours = (sec) => (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   let summary = '';
   if (view === 'stands') {
     let full = 0, touched = 0, bare = 0, fullThen = 0, raised = 0;
     for (const e of ents) {
-      const att = ecm[String(e.n)] || [], sd = sieveDepthDigits(e.n);
+      const att = only(ecm[String(e.n)] || []), sd = sieveDepthDigits(e.n);
       let past = null;
       if (cutoff) { const st = chartStateAt(e, att, cutoff); if (st.full) fullThen++; past = st.full ? -1 : st.digits ? chartLevelAt(e, st.digits, st.att, sd) : null; }
       if (e.status === 'full') { full++; out.push({ n: e.n, y: -1, c: GREEN, t: 'E(' + e.n + '): fully factored' }); if (past != null && past >= 0) out.push({ n: e.n, y: past, c: GREY, m: 'x', past: true }); continue; }
       const d = getCofactorDigits(e); if (!d) continue;
-      const cov = coveredTo(e, d, att, sd);
+      const cov = M ? chartLevelAt(e, d, att, sd) : coveredTo(e, d, att, sd);   // one method alone: not through the cache the grid uses
       if (att.length) touched++; else bare++;
       if (past != null && past !== cov) { raised++; out.push({ n: e.n, y: past, c: GREY, m: 'x', past: true }); }
-      out.push({ n: e.n, y: cov, c: att.length ? BLUE : GREY, m: att.length ? 'sq' : 'ci', t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left, no factor below ' + cov + ' digits' + (att.length ? ' (' + att.length + ' runs)' : ' (sieve only)') + (past != null && past !== cov ? ' — was ' + past + ' ' + chartAgoLabel() : '') });
+      out.push({ n: e.n, y: cov, c: att.length ? BLUE : GREY, m: att.length ? 'sq' : 'ci', t: 'E(' + e.n + '): ' + d.toLocaleString() + ' digits left, no factor below ' + cov + ' digits' + (M ? ' by ' + M + ' and the sieve alone' : '') + (att.length ? ' (' + att.length + (M ? ' ' + M : '') + ' runs)' : ' (sieve only)') + (past != null && past !== cov ? ' — was ' + past + ' ' + chartAgoLabel() : '') });
     }
-    summary = full.toLocaleString() + ' fully factored, ' + touched.toLocaleString() + ' with runs (squares), ' + bare.toLocaleString() + ' sieved only (rings).'
+    summary = (M ? 'By ' + M + ' and the sieve alone. ' : '') + full.toLocaleString() + ' fully factored, ' + touched.toLocaleString() + ' with ' + (M ? M + ' ' : '') + 'runs (squares), ' + bare.toLocaleString() + (M ? ' without (rings).' : ' sieved only (rings).')
       + (cutoff ? ' Since ' + cutoff + ': ' + (full - fullThen) + ' more fully factored, ' + raised + ' entries cleared deeper (crosses mark where they stood).' : '');
   } else if (view === 'left') {
     let tot = 0, big = 0, shrunk = 0, gone = 0;
@@ -16953,53 +16986,291 @@ async function chartPoints(view) {
       + (cutoff ? ' Since ' + cutoff + ': ' + shrunk + ' entries got smaller and ' + gone + ' were finished (crosses mark their size then).' : '');
   } else if (view === 'done') {
     let sec = 0, k = 0, secThen = 0;
-    for (const e of ents) { const s = getTotalCpuForEntry(e); if (!(s > 0)) continue; k++; sec += s;
+    for (const e of ents) { const s = M ? cpuOf(e, only(ecm[String(e.n)] || [])) : getTotalCpuForEntry(e); if (!(s > 0)) continue; k++; sec += s;
       let was = null;
-      if (cutoff) { const st = chartStateAt(e, ecm[String(e.n)] || [], cutoff); const w = workingDigitsFor(e), dg = w ? w.digits : 0; let t = 0; for (const a of st.att) { const x = attemptCpuSeconds(a, dg); if (x) t += x; } secThen += t; if (t < s * 0.98) { was = t; if (t > 0) out.push({ n: e.n, y: t / 3600, c: GREY, m: 'x', past: true }); } }
-      out.push({ n: e.n, y: s / 3600, c: e.status === 'full' ? GREEN : BLUE, m: e.status === 'full' ? 'tr' : 'sq', t: 'E(' + e.n + '): ' + fmtCpuTime(s) + ' spent' + (e.status === 'full' ? ', fully factored' : '') + (was != null ? ' — ' + fmtCpuTime(s - was) + ' of it' + since : '') }); }
-    summary = k.toLocaleString() + ' entries with timed runs, ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). Triangles: fully factored since.'
+      if (cutoff) { const st = chartStateAt(e, only(ecm[String(e.n)] || []), cutoff); const t = cpuOf(e, st.att); secThen += t; if (t < s * 0.98) { was = t; if (t > 0) out.push({ n: e.n, y: t / 3600, c: GREY, m: 'x', past: true }); } }
+      out.push({ n: e.n, y: s / 3600, c: e.status === 'full' ? GREEN : BLUE, m: e.status === 'full' ? 'tr' : 'sq', t: 'E(' + e.n + '): ' + fmtCpuTime(s) + ' spent' + (M ? ' on ' + M : '') + (e.status === 'full' ? ', fully factored' : '') + (was != null ? ' — ' + fmtCpuTime(s - was) + ' of it' + since : '') }); }
+    summary = k.toLocaleString() + ' entries with timed ' + (M ? M + ' ' : '') + 'runs, ' + hours(sec) + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). Triangles: fully factored since.'
       + (cutoff ? ' Since ' + cutoff + ': ' + ((sec - secThen) / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours (crosses: where an entry stood then).' : '');
   } else if (view === 'ahead') {
-    let sec = 0, k = 0, i = 0; const by = { ECM: 0, 'P-1': 0, 'P+1': 0 };
+    let sec = 0, k = 0, i = 0, first = 0; const by = { ECM: 0, 'P-1': 0, 'P+1': 0 };
     const note = document.getElementById('chartNote');
     for (const e of ents) {
       if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue;
       if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
-      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && recs[0]; if (!r || !(r.cpuTime > 0)) continue;
-      k++; sec += r.cpuTime; by[r.method] = (by[r.method] || 0) + 1;
-      out.push({ n: e.n, y: r.cpuTime / 3600, c: CHART_COL[r.method] || BLUE, m: CHART_MARK[r.method], t: 'E(' + e.n + '): next ' + recLabel(r) + ', ~' + fmtCpuTime(r.cpuTime) + ', +' + Number(r.gain).toFixed(2) + '%' });
+      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && (M ? recs.find(x => x.method === M) : recs[0]); if (!r || !(r.cpuTime > 0)) continue;
+      k++; sec += r.cpuTime; by[r.method] = (by[r.method] || 0) + 1; if (r === recs[0]) first++;
+      out.push({ n: e.n, y: r.cpuTime / 3600, c: CHART_COL[r.method] || BLUE, m: CHART_MARK[r.method], t: 'E(' + e.n + '): ' + (r === recs[0] ? 'next ' : 'planned, after ' + recLabel(recs[0]) + ': ') + recLabel(r) + ', ~' + fmtCpuTime(r.cpuTime) + ', +' + Number(r.gain).toFixed(2) + '%' });
     }
-    summary = 'The next run of each of ' + k.toLocaleString() + ' entries: ' + (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). ECM ' + by.ECM.toLocaleString() + ' (squares), P-1 ' + by['P-1'].toLocaleString() + ' (rings), P+1 ' + by['P+1'].toLocaleString() + ' (triangles).';
+    summary = M ? 'The ' + M + ' run among the three each plan lists: ' + k.toLocaleString() + ' entries have one (for ' + first.toLocaleString() + ' it is the very next run), ' + hours(sec) + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days).'
+      : 'The next run of each of ' + k.toLocaleString() + ' entries: ' + hours(sec) + ' core-hours in all (' + (sec / 86400).toFixed(0) + ' core-days). ECM ' + by.ECM.toLocaleString() + ' (squares), P-1 ' + by['P-1'].toLocaleString() + ' (rings), P+1 ' + by['P+1'].toLocaleString() + ' (triangles).';
   } else if (view === 'value') {
     let k = 0, i = 0, top = null; const note = document.getElementById('chartNote');
     for (const e of ents) {
       if (e.status === 'full') continue; const d = getCofactorDigits(e); if (!d) continue;
       if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
-      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && recs[0]; if (!r || !(r.cpuTime > 0) || !(r.gain > 0)) continue;
+      const recs = planForEntry(e.n, d, ecm[String(e.n)] || [], sieveDepthDigits(e.n)); const r = recs && (M ? recs.find(x => x.method === M) : recs[0]); if (!r || !(r.cpuTime > 0) || !(r.gain > 0)) continue;
       const v = r.gain / (r.cpuTime / 3600); k++; if (!top || v > top.v) top = { v, n: e.n };
       out.push({ n: e.n, y: v, c: CHART_COL[r.method] || BLUE, m: CHART_MARK[r.method], t: 'E(' + e.n + '): ' + recLabel(r) + ' — +' + Number(r.gain).toFixed(2) + '% for ' + fmtCpuTime(r.cpuTime) + ' = ' + v.toFixed(3) + '% per core-hour' });
     }
-    summary = k.toLocaleString() + ' entries; the best buy is E(' + (top ? top.n : '?') + ') at ' + (top ? top.v.toFixed(2) : '?') + '% per core-hour. Squares ECM, rings P-1, triangles P+1.';
+    summary = (M ? 'The ' + M + ' run among the three each plan lists. ' : '') + k.toLocaleString() + ' entries; the best buy is E(' + (top ? top.n : '?') + ') at ' + (top ? top.v.toFixed(2) : '?') + '% per core-hour. Squares ECM, rings P-1, triangles P+1.';
   } else if (view === 'last') {
-    const today = Date.now() / 86400000; let never = 0, k = 0, old = 0;
+    const today = Date.now() / 86400000; let never = 0, k = 0, old = 0, undated = 0;
     for (const e of ents) {
-      if (e.status === 'full') continue; const att = ecm[String(e.n)] || [];
+      if (e.status === 'full') continue; const att = only(ecm[String(e.n)] || []);
       let last = ''; for (const a of att) { const w = a.lastRun || a.date || ''; if (w > last) last = w; }
-      if (!last) { never++; out.push({ n: e.n, y: -1, c: GREY, m: 'ci', t: 'E(' + e.n + '): never run' }); continue; }
+      if (!last) { if (att.length) undated++; else never++;   // runs from before imports were dated have no day to show
+        out.push({ n: e.n, y: -1, c: GREY, m: 'ci', t: 'E(' + e.n + '): ' + (att.length ? att.length + (M ? ' ' + M : '') + ' run' + (att.length === 1 ? '' : 's') + ', none dated' : M ? 'no ' + M + ' run' : 'never run') }); continue; }
       const days = Math.max(0, today - Date.parse(last) / 86400000); k++; if (days > 90) old++;
-      out.push({ n: e.n, y: days, c: BLUE, m: 'sq', t: 'E(' + e.n + '): last run ' + last.slice(0, 10) + ', ' + Math.round(days) + ' days ago (' + att.length + ' runs)' });
+      out.push({ n: e.n, y: days, c: BLUE, m: 'sq', t: 'E(' + e.n + '): last ' + (M ? M + ' ' : '') + 'run ' + last.slice(0, 10) + ', ' + Math.round(days) + ' days ago (' + att.length + ' runs)' });
     }
-    summary = k.toLocaleString() + ' entries with a dated run, ' + old.toLocaleString() + ' of them untouched for over 90 days; ' + never.toLocaleString() + ' never run (the band at the top).';
+    summary = k.toLocaleString() + ' entries with a dated ' + (M ? M + ' ' : '') + 'run, ' + old.toLocaleString() + ' of them untouched ' + (M ? 'by it ' : '') + 'for over 90 days; ' + never.toLocaleString() + (M ? ' without one' : ' never run') + (undated ? ' and ' + undated.toLocaleString() + ' whose ' + (M ? M + ' ' : '') + 'runs carry no date' : '') + ' (the band at the top).';
   }
   return { pts: out, summary };
+}
+// The eight views that are not one dot per entry along n. Each returns
+// { kind, pts | bars | lines, x: { lo, hi, time?, label }, y: { label, log? }, summary }.
+async function chartSeriesFor(view) {
+  const ecm = loadECM(), ents = chartRange(), css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
+  const M = _chartMethod, GREY = col('--text-muted'), GREEN = col('--green');
+  const inRange = new Set(ents.map(e => e.n)), hist = loadHistory().filter(r => Array.isArray(r) && r.length >= 5 && inRange.has(r[0]));
+  const hours = (sec) => (sec / 3600).toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const srcOf = (r) => CHART_SRC[r[3]] || ['other', 'x'];
+  const mCode = { ECM: 'e', 'P-1': 'p', 'P+1': 'q' }[M];
+  const nowMonth = monthOf(Date.now() / 1000);
+  if (view === 'finds') {
+    const fdbN = hist.filter(r => r[3] === 'f').length, recs = hist.filter(r => r[1] > 0 && r[3] !== 'f' && (!mCode || r[3] === mCode)); if (!recs.length) return { kind: 'bars', bars: [], x: { lo: 0, hi: 1, time: true, label: 'month' }, y: { label: 'factors found' }, summary: 'No dated finds of your own in the range' + (fdbN ? ' (FactorDB supplied ' + fdbN.toLocaleString() + ')' : '') + '.' };
+    const first = monthOf(Math.min(...recs.map(r => r[1]))), months = monthsBetween(first, nowMonth);
+    const order = ['e', 'p', 'q', 's', 'm'], colors = { e: CHART_COL.ECM, p: CHART_COL['P-1'], q: CHART_COL['P+1'], s: GREY, m: GREEN };
+    const bars = months.map(ym => ({ x: monthStart(ym), label: ym, parts: order.map(c => ({ v: 0, c: colors[c], name: CHART_SRC[c][0], code: c })) }));
+    const at = new Map(bars.map(b => [b.label, b]));
+    for (const r of recs) { const b = at.get(monthOf(r[1])); if (b) b.parts[order.indexOf(r[3])] && (b.parts[order.indexOf(r[3])].v += 1); }
+    let run = 0; for (const b of bars) { b.total = b.parts.reduce((a, p) => a + p.v, 0); run += b.total; b.cum = run; b.t = b.label + ': ' + b.total + ' found (' + b.parts.filter(p => p.v).map(p => p.name + ' ' + p.v).join(', ') + '); ' + run + ' so far'; }
+    const by = {}; for (const r of recs) by[r[3]] = (by[r[3]] || 0) + 1;
+    return { kind: 'bars', bars, cumulative: true, x: { lo: bars[0].x, hi: monthStart(nowMonth) + 32 * 86400, time: true, label: 'month' }, y: { label: 'factors found' },
+      legend: order.filter(c => by[c]).map(c => ['bar', CHART_SRC[c][0], colors[c]]),
+      summary: recs.length.toLocaleString() + ' dated finds of your own since ' + first + ': ' + order.filter(c => by[c]).map(c => CHART_SRC[c][0] + ' ' + by[c].toLocaleString()).join(', ') + '. Line: the running total.' + (fdbN ? ' FactorDB supplied ' + fdbN.toLocaleString() + ' more, not shown.' : '') };
+  }
+  if (view === 'full') {
+    const last = new Map(); for (const r of hist) if (r[1] > 0) last.set(r[0], Math.max(last.get(r[0]) || 0, r[1]));
+    const done = ents.filter(e => e.status === 'full'), dated = done.filter(e => last.has(e.n)).map(e => last.get(e.n)).sort((a, b) => a - b);
+    if (!dated.length) return { kind: 'lines', lines: [], x: { lo: 0, hi: 1, time: true, label: 'month' }, y: { label: 'entries fully factored' }, summary: done.length.toLocaleString() + ' fully factored, none with a dated find.' };
+    const first = monthOf(dated[0]), months = monthsBetween(first, nowMonth), base = done.length - dated.length;
+    let i = 0; const pts = months.map(ym => { const end = monthStart(ym) + 32 * 86400; while (i < dated.length && dated[i] < end) i++; return { x: monthStart(ym), y: base + i, t: ym + ': ' + (base + i).toLocaleString() + ' fully factored' }; });
+    return { kind: 'lines', lines: [{ c: GREEN, pts }], x: { lo: pts[0].x, hi: monthStart(nowMonth) + 32 * 86400, time: true, label: 'month' }, y: { label: 'entries fully factored' },
+      summary: done.length.toLocaleString() + ' fully factored in the range; ' + dated.length.toLocaleString() + ' of them finished since the history began (' + first + '), ' + base.toLocaleString() + ' before it (the line starts there).' };
+  }
+  if (view === 'sizes') {
+    const fdbN = hist.filter(r => r[3] === 'f').length, recs = hist.filter(r => r[2] > 0 && r[3] !== 'f' && (!mCode || r[3] === mCode)), colors = { e: CHART_COL.ECM, p: CHART_COL['P-1'], q: CHART_COL['P+1'], s: GREY, m: GREEN };
+    const pts = recs.map(r => { const [name, m] = srcOf(r); return { n: r[0], y: r[2], c: colors[r[3]] || GREY, m, t: 'E(' + r[0] + '): ' + r[2] + '-digit factor, ' + name + (r[1] > 0 ? ', ' + new Date(r[1] * 1000).toISOString().slice(0, 10) : '') }; });
+    const by = {}; for (const r of recs) by[r[3]] = (by[r[3]] || 0) + 1; const big = recs.reduce((m, r) => r[2] > (m ? m[2] : 0) ? r : m, null);
+    return { kind: 'scatter', pts, x: { label: 'n' }, y: { label: 'digits of the factor' }, legend: Object.keys(colors).filter(c => by[c]).map(c => [CHART_SRC[c][1], CHART_SRC[c][0], colors[c]]),
+      summary: recs.length.toLocaleString() + ' factors found by your own work: ' + Object.keys(by).map(c => (CHART_SRC[c] || ['other'])[0] + ' ' + by[c].toLocaleString()).join(', ') + (big ? '. The largest is ' + big[2] + ' digits, E(' + big[0] + ').' : '.') + (fdbN ? ' FactorDB supplied ' + fdbN.toLocaleString() + ' more, not shown.' : '') };
+  }
+  if (view === 'expect') {
+    // The odds of every run made, summed into how many factors of each size should have
+    // turned up — a factor of 10^s having density 1/s — against the finds on record.
+    const K0 = 11, K1 = 40, exp = new Float64Array(K1 + 1), found = new Float64Array(K1 + 1), fdb = new Float64Array(K1 + 1);
+    const pmMemo = new Map(), pm = (m, b1, b2, s) => { const k = m + '|' + b1 + '|' + b2 + '|' + s; let v = pmMemo.get(k); if (v === undefined) { v = pm1Probability(s, b1, b2, m); pmMemo.set(k, v); } return v; };
+    const best = (att, m) => { let b = null; for (const a of att) { if (a.method !== m) continue; const b1 = parseB1(a.b1); if (!b1) continue; const b2 = a.b2 ? parseB1(a.b2) : pmDefaultB2(m, b1); if (!b || b1 > b.b1 || (b1 === b.b1 && b2 > b.b2)) b = { b1, b2 }; } return b; };
+    const note = document.getElementById('chartNote'); let i = 0;
+    const F = new Map(), start = historyStartDate();   // finds before the history began are not on record, so neither are the runs that made them counted
+    for (const e of ents) {
+      const att = (ecm[String(e.n)] || []).filter(a => (a.lastRun || a.date || '') >= start); if (!att.length) continue;
+      if (++i % 400 === 0) { if (note) note.textContent = 'Summing the odds… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
+      const D = getCofactorDigits(e) || entryDigits(e) || 100000, runs = ecmRunsOf(att.filter(a => a.method === 'ECM'), D), bm = best(att, 'P-1'), bp = best(att, 'P+1');
+      const f = new Float64Array(K1 + 1);
+      for (let k = K0; k <= K1; k++) { const sMid = k - 0.5; const pe = ecmRunsProb(sMid, runs); const cov = (bm || bp) ? pmCoverageOf(bm ? pm('P-1', bm.b1, bm.b2, sMid) : 0, bp ? pm('P-1', bp.b1, bp.b2, sMid) : 0, bp ? pm('P+1', bp.b1, bp.b2, sMid) : 0) : 0;
+        f[k] = 1 - (1 - pe) * (1 - cov); exp[k] += f[k] / sMid; }
+      F.set(e.n, f);
+    }
+    for (const r of hist) { const k = r[2]; if (!(k >= K0 && k <= K1)) continue; if (r[3] === 'e' || r[3] === 'p' || r[3] === 'q') found[k]++; else if (r[3] === 'f') { fdb[k]++; const f = F.get(r[0]); if (f) exp[k] -= f[k]; } }
+    const bars = []; let te = 0, tf = 0; for (let k = K0; k <= K1; k++) { const ev = Math.max(0, exp[k]); te += ev; tf += found[k]; bars.push({ x: k, label: k + ' digits', outline: ev, parts: [{ v: found[k], c: CHART_COL.ECM, name: 'found' }], t: k + '-digit factors: ' + found[k] + ' found, ' + ev.toFixed(1) + ' expected' + (fdb[k] ? ' (' + fdb[k] + ' more came from FactorDB)' : '') }); }
+    return { kind: 'bars', bars, x: { lo: K0 - 0.5, hi: K1 + 0.5, label: 'digits of the factor' }, y: { label: 'factors' }, legend: [['bar', 'found', CHART_COL.ECM], ['box', 'expected', col('--text-dim')]],
+      summary: tf.toLocaleString() + ' found by your runs against ' + te.toFixed(0) + ' expected over 11–40 digits (' + (te > 0 ? (100 * tf / te).toFixed(0) + '%' : '–') + '). Expected = the odds of every run dated since ' + start + ', when the history began, summed; a factor of s digits has density 1/s.' };
+  }
+  if (view === 'level') {
+    const LV = [[25, CHART_COL.ECM, 'sq'], [30, CHART_COL['P-1'], 'ci'], [35, CHART_COL['P+1'], 'tr']], lines = LV.map(([d, c, m]) => ({ c, m, d, pts: [], total: 0 }));
+    const sorted = ents.filter(e => e.status !== 'full').sort((a, b) => a.n - b.n); let i = 0; const note = document.getElementById('chartNote');
+    for (const e of sorted) {
+      const D = getCofactorDigits(e); if (!D) continue;
+      if (++i % 400 === 0) { if (note) note.textContent = 'Pricing… ' + i.toLocaleString() + ' of ' + sorted.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
+      const rows = costForEntry(e, D, ecm[String(e.n)] || []);
+      for (const ln of lines) { const r = rows.find(x => x.d === ln.d); const c = r ? r.cLo : 0; ln.total += c; ln.pts.push({ x: e.n, y: ln.total / 3600, t: 'to ' + ln.d + ' digits, up to E(' + e.n + '): ' + hours(ln.total) + ' core-hours (this entry ' + fmtCpuTime(c) + ')' }); }
+    }
+    return { kind: 'lines', lines, x: { label: 'n' }, y: { label: 'core-hours, running total', log: true }, legend: LV.map(([d, c, m]) => [m, 'to ' + d + ' digits', c]),
+      summary: 'Every entry in the range to 63% at the level: ' + lines.map(ln => ln.d + ' digits ' + hours(ln.total) + ' h (' + (ln.total / 86400).toFixed(0) + ' core-days)').join(', ') + '.' };
+  }
+  if (view === 'finish') {
+    const pts = []; let i = 0, hi = null; const note = document.getElementById('chartNote');
+    for (const e of ents) {
+      if (e.status === 'full') continue; const D = getCofactorDigits(e); if (!D) continue;
+      if (++i % 300 === 0 && !_planCache.has(e.n)) { if (note) note.textContent = 'Planning… ' + i.toLocaleString() + ' of ' + ents.length.toLocaleString(); await new Promise(r => setTimeout(r, 0)); }
+      const recs = planForEntry(e.n, D, ecm[String(e.n)] || [], sieveDepthDigits(e.n)), r = recs && recs[0]; if (!r) continue;
+      const cleared = Math.max(confidentlyCleared(parseInt(r.rawCurves || r.curves) || 0, r.rawB1 || 0, undefined, ecmBigNumber(D)), sieveDepthDigits(e.n));
+      const fin = completionOdds(D, r.targetDigits || 0, cleared); if (!(fin > 0)) continue;
+      if (!hi || fin > hi.fin) hi = { fin, n: e.n };
+      pts.push({ n: e.n, y: 100 * fin, c: CHART_COL[r.method] || CHART_COL.ECM, m: CHART_MARK[r.method], t: 'E(' + e.n + '): ' + D.toLocaleString() + ' digits left; a find by ' + recLabel(r) + ' completes it with ' + (100 * fin).toFixed(fin < 0.01 ? 2 : 1) + '% odds' });
+    }
+    const near = pts.filter(p => p.y >= 25).length;
+    return { kind: 'scatter', pts, x: { label: 'n' }, y: { label: '% that a find completes it', log: true }, legend: [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]],
+      summary: pts.length.toLocaleString() + ' entries; ' + near.toLocaleString() + ' where a find would complete the entry with 25% odds or better' + (hi ? '; the best is E(' + hi.n + ') at ' + (100 * hi.fin).toFixed(0) + '%' : '') + '. Mark: the method of the next run.' };
+  }
+  if (view === 'times') {
+    const pts = []; const by = {}; const newest = new Map(); for (const r of hist) if (r[1] > 0) newest.set(r[0], Math.max(newest.get(r[0]) || 0, r[1]));
+    for (const e of ents) {
+      const D = getCofactorDigits(e); if (!D) continue;
+      for (const a of ecm[String(e.n)] || []) {
+        if (!a || !(a.ms > 0) || (M && a.method !== M)) continue; const day = a.lastRun || a.date; if (!day) continue;
+        const at = Date.parse(String(day).slice(0, 10) + 'T12:00:00Z') / 1000; if (!isFinite(at) || (newest.get(e.n) || 0) > at) continue;   // a find since changed the number
+        const b1 = parseB1(a.b1), curves = timedCurves(a); if (!b1 || curves <= 0) continue;
+        const from = (a.method === 'P-1' && a.from) ? parseB1(a.from) : 0;
+        const est = estimateCpuSeconds(a.method, b1, a.b2 ? parseB1(a.b2) : null, curves, D, from > 0 && from <= b1 ? from : 0); if (!(est > 0)) continue;
+        const ratio = (a.ms / 1000) / est; by[a.method] = (by[a.method] || []); by[a.method].push(ratio);
+        pts.push({ x: at, y: ratio, c: CHART_COL[a.method] || CHART_COL.ECM, m: CHART_MARK[a.method] || 'sq', t: 'E(' + e.n + ') ' + a.method + ' ' + b1.toLocaleString() + (a.method === 'ECM' ? ' x' + curves : '') + ' on ' + String(day).slice(0, 10) + ': took ' + fmtCpuTime(a.ms / 1000) + ', estimated ' + fmtCpuTime(est) + ' (' + ratio.toFixed(2) + 'x)' });
+      }
+    }
+    const med = (xs) => { const t = xs.slice().sort((a, b) => a - b); return t.length ? t[Math.floor(t.length / 2)] : null; };
+    const xs = pts.map(p => p.x);
+    return { kind: 'scatter', pts, x: { lo: xs.length ? Math.min(...xs) - 86400 : 0, hi: xs.length ? Math.max(...xs) + 86400 : 1, time: true, label: 'date of the run' }, y: { label: 'real time / estimate', log: true, one: true },
+      legend: [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]],
+      summary: pts.length.toLocaleString() + ' timed runs; median real/estimate ' + Object.keys(by).map(m => m + ' ' + med(by[m]).toFixed(2)).join(', ') + '. Above 1: slower than estimated.' };
+  }
+  if (view === 'queued') {
+    const now = Date.now(), batches = activeBatches(loadQueue(), now); const pts = []; let sec = 0; const by = {};
+    for (const b of batches) { const done = new Set(b.done || []);
+      for (const r of b.runs || []) { const [n, m, b1, c] = r; if (!inRange.has(n) || done.has(queueKeyOf(n, m, b1)) || (M && m !== M)) continue; const e = entryByN(n), D = e ? getCofactorDigits(e) : 0; if (!D) continue;
+        const t = estimateCpuSeconds(m, b1, null, m === 'ECM' ? c : 1, D); if (!(t > 0)) continue; sec += t; by[m] = (by[m] || 0) + 1;
+        pts.push({ n, y: t / 3600, c: CHART_COL[m] || CHART_COL.ECM, m: CHART_MARK[m], t: 'E(' + n + '): ' + m + ' ' + Number(b1).toLocaleString() + (m === 'ECM' ? ' x' + c : '') + ', ~' + fmtCpuTime(t) + ' (batch of ' + b.at.slice(0, 10) + ')' }); } }
+    return { kind: 'scatter', pts, x: { label: 'n' }, y: { label: 'CPU hours', log: true }, legend: [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]],
+      summary: batches.length ? pts.length.toLocaleString() + ' runs still out in ' + batches.length + ' batch' + (batches.length === 1 ? '' : 'es') + ' (' + Object.keys(by).map(m => m + ' ' + by[m].toLocaleString()).join(', ') + '), ' + hours(sec) + ' core-hours; the latest is expected done ' + batches[batches.length - 1].eta.slice(0, 10) + '.' : 'No batch is out: nothing queued.' };
+  }
+  // The marginal worth of every dated run of your own: the factors it should have found
+  // beyond what earlier runs on the same number already covered (by date), summed over
+  // sizes 11–40 with density 1/s; and its hours. Shared by the three monthly views.
+  const ownRuns = () => {
+    const out = []; let undated = 0; const K0 = 11, K1 = 40;
+    const pmMemo = new Map(), pm = (m, b1, b2, sm) => { const k = m + '|' + b1 + '|' + b2 + '|' + sm; let v = pmMemo.get(k); if (v === undefined) { v = pm1Probability(sm, b1, b2, m); pmMemo.set(k, v); } return v; };
+    for (const e of ents) {
+      const att = (ecm[String(e.n)] || []).filter(a => a && (a.ms > 0 || parseB1(a.b1))); if (!att.length) continue;
+      const D = getCofactorDigits(e) || entryDigits(e) || 100000, big = ecmBigNumber(D);
+      const dated = att.map(a => ({ a, day: String(a.lastRun || a.date || '').slice(0, 10) })).filter(x => { if (!x.day) undated++; return !!x.day; }).sort((p, q) => p.day < q.day ? -1 : p.day > q.day ? 1 : 0);
+      const F = new Float64Array(K1 + 1); let bm = null, bp = null;
+      for (const { a, day } of dated) {
+        const b1 = parseB1(a.b1); if (!b1) continue; let worth = 0;   // with a method chosen, every run still advances the coverage; only that method's runs are reported
+        if (a.method === 'ECM') { const cv = timedCurves(a) || parseInt(a.curves) || 0; if (!cv) continue; const s2 = ecmRunStage2(b1, a.b2 ? parseB1(a.b2) : 0, D);
+          for (let k = K0; k <= K1; k++) { const sm = k - 0.5, pr = ecmProbability(sm, cv, b1, s2.big, s2.B2); worth += (1 - F[k]) * pr / sm; F[k] = 1 - (1 - F[k]) * (1 - pr); } }
+        else { const b2 = a.b2 ? parseB1(a.b2) : pmDefaultB2(a.method, b1), run = { b1, b2 };
+          const nbm = a.method === 'P-1' && (!bm || b1 > bm.b1) ? run : bm, nbp = a.method === 'P+1' && (!bp || b1 > bp.b1) ? run : bp;
+          for (let k = K0; k <= K1; k++) { const sm = k - 0.5; const was = (bm || bp) ? pmCoverageOf(bm ? pm('P-1', bm.b1, bm.b2, sm) : 0, bp ? pm('P-1', bp.b1, bp.b2, sm) : 0, bp ? pm('P+1', bp.b1, bp.b2, sm) : 0) : 0;
+            const now = pmCoverageOf(nbm ? pm('P-1', nbm.b1, nbm.b2, sm) : 0, nbp ? pm('P-1', nbp.b1, nbp.b2, sm) : 0, nbp ? pm('P+1', nbp.b1, nbp.b2, sm) : 0);
+            const pr = was < 1 ? Math.max(0, now - was) / (1 - was) : 0; worth += (1 - F[k]) * pr / sm; F[k] = 1 - (1 - F[k]) * (1 - pr); }
+          bm = nbm; bp = nbp; }
+        if (M && a.method !== M) continue;
+        out.push({ n: e.n, method: a.method, day, month: day.slice(0, 7), sec: a.ms > 0 ? a.ms / 1000 : 0, worth });
+      }
+    }
+    return { runs: out, undated };
+  };
+  const ownFinds = hist.filter(r => r[1] > 0 && r[3] !== 'f' && (!mCode || r[3] === mCode));
+  const monthBars = (runs, finds) => { const days = runs.map(r => r.day).concat(finds.map(r => new Date(r[1] * 1000).toISOString().slice(0, 10))).filter(Boolean).sort(); if (!days.length) return null;
+    const months = monthsBetween(days[0].slice(0, 7), nowMonth), at = new Map(months.map(ym => [ym, { x: monthStart(ym), label: ym, sec: 0, worth: 0, finds: 0, parts: [] }]));
+    for (const r of runs) { const b = at.get(r.month); if (b) { b.sec += r.sec; b.worth += r.worth; } }
+    for (const r of finds) { const b = at.get(monthOf(r[1])); if (b) b.finds++; }
+    return months.map(ym => at.get(ym)); };
+  if (view === 'price' || view === 'bought' || view === 'expm') {
+    const note = document.getElementById('chartNote'); if (note) note.textContent = 'Summing the odds…'; await new Promise(r => setTimeout(r, 0));
+    const { runs, undated } = ownRuns(), bars = monthBars(runs, ownFinds);
+    if (!bars) return { kind: 'bars', bars: [], x: { lo: 0, hi: 1, time: true, label: 'month' }, y: { label: '' }, summary: 'No dated runs or finds of your own in the range.' };
+    const tot = bars.reduce((t, b) => ({ sec: t.sec + b.sec, worth: t.worth + b.worth, finds: t.finds + b.finds }), { sec: 0, worth: 0, finds: 0 });
+    const tail = (undated ? ' ' + undated.toLocaleString() + ' undated runs are left out.' : '');
+    if (view === 'price') {
+      let top = 0; for (const b of bars) if (b.finds) top = Math.max(top, b.sec / 3600 / b.finds);
+      for (const b of bars) { const h = b.sec / 3600; if (b.finds) { b.parts = [{ v: h / b.finds, c: CHART_COL.ECM }]; b.t = b.label + ': ' + (h / b.finds).toFixed(1) + ' core-hours per find (' + hours(b.sec) + ' h, ' + b.finds + ' finds)'; }
+        else { b.parts = [{ v: h > 0 ? top * 1.15 || h : 0, c: GREY }]; b.t = b.label + ': no find for ' + hours(b.sec) + ' core-hours'; } }
+      return { kind: 'bars', bars, x: { lo: bars[0].x, hi: monthStart(nowMonth) + 32 * 86400, time: true, label: 'month' }, y: { label: 'core-hours per find' }, legend: [['bar', 'hours per find', CHART_COL.ECM], ['bar', 'no find that month', GREY]],
+        summary: tot.finds ? hours(tot.sec) + ' core-hours for ' + tot.finds.toLocaleString() + ' finds since ' + bars[0].label + ': ' + (tot.sec / 3600 / tot.finds).toFixed(1) + ' core-hours per find over all.' + tail : hours(tot.sec) + ' core-hours, no find of your own on record.' + tail };
+    }
+    if (view === 'bought') {
+      for (const b of bars) { const v = b.sec > 0 ? b.worth / (b.sec / 3600) * 1000 : 0; b.parts = [{ v, c: CHART_COL.ECM }]; b.t = b.label + ': ' + v.toFixed(1) + ' expected finds per 1,000 core-hours (' + hours(b.sec) + ' h, ' + b.worth.toFixed(1) + ' expected)'; }
+      return { kind: 'bars', bars, x: { lo: bars[0].x, hi: monthStart(nowMonth) + 32 * 86400, time: true, label: 'month' }, y: { label: 'expected finds per 1,000 core-hours' },
+        summary: 'Over all: ' + (tot.sec > 0 ? (tot.worth / (tot.sec / 3600) * 1000).toFixed(1) : '–') + ' expected finds per 1,000 core-hours (' + tot.worth.toFixed(1) + ' expected for ' + hours(tot.sec) + ' h). Each run counts only the odds it added to what earlier runs on the same number had.' + tail };
+    }
+    for (const b of bars) { b.parts = [{ v: b.finds, c: CHART_COL.ECM }]; b.outline = b.worth; b.t = b.label + ': ' + b.finds + ' found, ' + b.worth.toFixed(1) + ' expected'; }
+    return { kind: 'bars', bars, x: { lo: bars[0].x, hi: monthStart(nowMonth) + 32 * 86400, time: true, label: 'month' }, y: { label: 'factors' }, legend: [['bar', 'found', CHART_COL.ECM], ['box', 'expected', col('--text-dim')]],
+      summary: tot.finds.toLocaleString() + ' found against ' + tot.worth.toFixed(0) + ' expected (' + (tot.worth > 0 ? (100 * tot.finds / tot.worth).toFixed(0) + '%' : '–') + ') since ' + bars[0].label + '.' + tail };
+  }
+  if (view === 'bands') {
+    const edges = [0, 300, 1000, 3000, 10000, 30000, 100000, Infinity], names = ['under 300', '300–1k', '1k–3k', '3k–10k', '10k–30k', '30k–100k', 'over 100k'];
+    const bars = names.map((name, i) => ({ x: i, label: name, sec: 0, finds: 0, entries: 0, parts: [] }));
+    const findsOf = new Map(); for (const r of hist) if (r[3] !== 'f') findsOf.set(r[0], (findsOf.get(r[0]) || 0) + 1);
+    for (const e of ents) { const D = getCofactorDigits(e) || entryDigits(e); if (!D) continue; let i = 0; while (D >= edges[i + 1]) i++; const b = bars[i]; b.entries++; b.sec += getTotalCpuForEntry(e) || 0; b.finds += findsOf.get(e.n) || 0; }
+    for (const b of bars) { const v = b.sec > 0 ? b.finds / (b.sec / 3600) * 1000 : 0; b.parts = [{ v, c: CHART_COL.ECM }]; b.t = b.label + ' digits: ' + b.entries.toLocaleString() + ' entries, ' + hours(b.sec) + ' core-hours, ' + b.finds + ' finds — ' + v.toFixed(1) + ' per 1,000 core-hours'; }
+    const best = bars.filter(b => b.sec > 0).sort((p, q) => q.parts[0].v - p.parts[0].v)[0];
+    return { kind: 'bars', bars, x: { lo: -0.5, hi: bars.length - 0.5, label: 'digits left', ticks: bars.map(b => [b.x, b.label.replace('–', '-')]) }, y: { label: 'finds per 1,000 core-hours' },
+      summary: (best ? 'The time pays best on entries of ' + best.label + ' digits: ' + best.parts[0].v.toFixed(1) + ' finds per 1,000 core-hours. ' : '') + 'Finds by your own work, hours by every run. Hover a bar for its figures.' };
+  }
+  if (view === 'frontier') {
+    const pts = []; for (const e of ents) { if (e.status === 'full') continue; const D = getCofactorDigits(e); if (!D) continue; const att = ecm[String(e.n)] || [];
+      pts.push({ x: D, n: e.n, y: coveredTo(e, D, att, sieveDepthDigits(e.n)), c: att.length ? CHART_COL.ECM : GREY, m: att.length ? 'sq' : 'ci', t: 'E(' + e.n + '): ' + D.toLocaleString() + ' digits left, no factor below ' + coveredTo(e, D, att, sieveDepthDigits(e.n)) + ' digits (' + att.length + ' runs)' }); }
+    return { kind: 'scatter', pts, x: { label: 'digits left', log: true }, y: { label: 'digits ruled out' }, legend: [['sq', 'has runs', CHART_COL.ECM], ['ci', 'sieve only', GREY]], summary: pts.length.toLocaleString() + ' entries still open. The step at each level is the planner\'s 63%; the dots below the step of their size are the ones behind.' };
+  }
+  if (view === 'runsper') {
+    const findsOf = new Set(hist.filter(r => r[3] !== 'f').map(r => r[0])); const cap = 30, bars = [];
+    for (let k = 0; k <= cap; k++) bars.push({ x: k, label: k === cap ? cap + '+' : String(k), parts: [{ v: 0, c: CHART_COL.ECM, name: 'with a find' }, { v: 0, c: GREY, name: 'none yet' }] });
+    let tot = 0; for (const e of ents) { const k = Math.min(cap, (ecm[String(e.n)] || []).length); bars[k].parts[findsOf.has(e.n) ? 0 : 1].v++; tot++; }
+    for (const b of bars) b.t = b.label + ' runs: ' + (b.parts[0].v + b.parts[1].v).toLocaleString() + ' entries, ' + b.parts[0].v.toLocaleString() + ' with a find of yours';
+    const none = bars[0].parts[0].v + bars[0].parts[1].v;
+    return { kind: 'bars', bars, x: { lo: -0.5, hi: cap + 0.5, label: 'runs on the entry' }, y: { label: 'entries' }, legend: [['bar', 'with a find', CHART_COL.ECM], ['bar', 'none yet', GREY]],
+      summary: tot.toLocaleString() + ' entries; ' + none.toLocaleString() + ' never run; ' + findsOf.size.toLocaleString() + ' with a find of your own.' };
+  }
+  if (view === 'batches') {
+    const q = loadQueue().filter(b => (b.runs || []).length || (b.done || []).length).sort((p, r) => p.at < r.at ? -1 : 1);
+    if (!q.length) return { kind: 'bars', bars: [], x: { lo: 0, hi: 1, time: true, label: 'batch, by the day it was made' }, y: { label: 'runs' }, summary: 'No batch on record (the queue forgets a batch once its hold lapses).' };
+    const back = (b) => { let last = ''; const done = new Set(b.done || []); for (const [n, m, b1] of b.runs || []) { if (!done.has(queueKeyOf(n, m, b1))) continue; for (const a of ecm[String(n)] || []) if (a.method === m && parseB1(a.b1) === b1 && (a.lastRun || '') > last) last = a.lastRun; } return last; };
+    const bars = q.map(b => { const runs = (b.runs || []).length, done = (b.done || []).length, came = back(b);
+      return { x: Date.parse(b.at) / 1000, label: b.at.slice(0, 10), parts: [{ v: done, c: CHART_COL.ECM }, { v: Math.max(0, runs - done), c: GREY }], t: 'batch of ' + b.at.slice(0, 10) + ': ' + runs + ' runs, ' + done + ' back' + (came ? ', results imported ' + came : '') + (b.released ? ', released ' + b.released.slice(0, 10) : Date.parse(b.until) > Date.now() ? ', still out (expected done ' + b.eta.slice(0, 10) + ')' : ', lapsed') }; });
+    const xs = bars.map(b => b.x);
+    return { kind: 'bars', bars, x: { lo: Math.min(...xs) - 3 * 86400, hi: Math.max(...xs) + 4 * 86400, time: true, label: 'batch, by the day it was made', days: true }, y: { label: 'runs' }, legend: [['bar', 'came back', CHART_COL.ECM], ['bar', 'not yet', GREY]],
+      summary: q.length + ' batch' + (q.length === 1 ? '' : 'es') + ' on record, ' + bars.reduce((t, b) => t + b.parts[0].v, 0).toLocaleString() + ' of ' + bars.reduce((t, b) => t + b.parts[0].v + b.parts[1].v, 0).toLocaleString() + ' runs back. The queue keeps a batch until its hold lapses, so this is recent history only.' };
+  }
+  if (view === 'pmlevel') {
+    const pts = []; let lag = 0, k = 0;
+    const bestB1 = (att, m) => Math.max(0, ...att.filter(a => a.method === m).map(a => parseB1(a.b1) || 0));
+    for (const e of ents) { if (e.status === 'full') continue; const D = getCofactorDigits(e); if (!D) continue; const att = ecm[String(e.n)] || []; const lv = chartLevelAt(e, D, att.filter(a => a.method === 'ECM'), sieveDepthDigits(e.n));
+      const p1 = bestB1(att, 'P-1'), q1 = bestB1(att, 'P+1'); if (!p1 && !q1) continue; k++;
+      const jit = ((e.n * 7919) % 97) / 97 - 0.5;   // spread the marks a little within the level's column
+      if (p1) pts.push({ x: lv + jit * 3, n: e.n, y: p1, c: CHART_COL['P-1'], m: 'ci', t: 'E(' + e.n + '): ECM alone to ' + lv + ' digits; best P-1 at ' + p1.toLocaleString() + (q1 ? ', P+1 at ' + q1.toLocaleString() : '') });
+      if (q1) pts.push({ x: lv + jit * 3, n: e.n, y: q1, c: CHART_COL['P+1'], m: 'tr', t: 'E(' + e.n + '): ECM alone to ' + lv + ' digits; best P+1 at ' + q1.toLocaleString() + (p1 ? ', P-1 at ' + p1.toLocaleString() : '') }); }
+    return { kind: 'scatter', pts, x: { label: 'digits cleared by ECM alone' }, y: { label: 'best B1 of P-1 / P+1', log: true }, legend: [['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]],
+      summary: k.toLocaleString() + ' open entries with a P-1 or P+1 run. Read it column by column: within one ECM level, the low marks are the entries whose P-1/P+1 lags.' };
+  }
+  if (view === 'fsizes') {
+    const colors = { e: CHART_COL.ECM, p: CHART_COL['P-1'], q: CHART_COL['P+1'], s: GREY, m: GREEN }, pts = [];
+    for (const r of ownFinds.concat(hist.filter(r => !(r[1] > 0) && r[3] !== 'f' && (!mCode || r[3] === mCode)))) { if (!(r[2] > 0)) continue; const e = entryByN(r[0]); const D = e ? (getCofactorDigits(e) || entryDigits(e)) : 0; if (!D) continue; const [name, m] = srcOf(r);
+      pts.push({ x: D, n: r[0], y: r[2], c: colors[r[3]] || GREY, m, t: 'E(' + r[0] + '), ' + D.toLocaleString() + ' digits: ' + r[2] + '-digit factor by ' + name + (r[1] > 0 ? ', ' + new Date(r[1] * 1000).toISOString().slice(0, 10) : '') }); }
+    const by = {}; for (const p of pts) by[p.m] = (by[p.m] || 0) + 1;
+    return { kind: 'scatter', pts, x: { label: 'digits of the number now', log: true }, y: { label: 'digits of the factor', line: sieveDepthDigits(0) || 10 }, legend: [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']], ['x', 'sieve / by hand', GREY]],
+      summary: pts.length.toLocaleString() + ' factors found by your own work; the dotted line is the sieve\'s depth, below which ECM never needs to look.' };
+  }
+  if (view === 'nfact') {
+    const cap = 12, bars = []; for (let k = 1; k <= cap; k++) bars.push({ x: k, label: k === cap ? cap + '+' : String(k), parts: [{ v: 0, c: CHART_COL.ECM }] });
+    let tot = 0, sum = 0; for (const e of ents) { if (e.status !== 'full') continue; const k = (e.factors || []).reduce((t, f) => t + (parseInt(String(f).split('^')[1]) || 1), 0); if (!k) continue; tot++; sum += k; bars[Math.min(cap, k) - 1].parts[0].v++; }
+    for (const b of bars) b.t = b.label + ' prime factors: ' + b.parts[0].v.toLocaleString() + ' finished entries';
+    return { kind: 'bars', bars, x: { lo: 0.5, hi: cap + 0.5, label: 'prime factors (with multiplicity)' }, y: { label: 'finished entries' },
+      summary: tot.toLocaleString() + ' fully factored entries, ' + (tot ? (sum / tot).toFixed(1) : '–') + ' prime factors each on average.' };
+  }
+  return null;
 }
 async function drawChart() {
   const view = _chartView, cv = document.getElementById('chartCanvas'); if (!cv) return;
   const def = CHART_VIEWS.find(v => v[0] === view);
   document.getElementById('chartNote').textContent = def[2];
+  const spec = CHART_VIEWS.findIndex(v => v[0] === view) >= 6 ? await chartSeriesFor(view) : null;   // the first six are one dot per entry along n
+  if (spec) { if (_chartView !== view || !document.getElementById('chartCanvas')) return; document.getElementById('chartNote').textContent = def[2] + (_chartMethod && document.getElementById('chartMethodRow').style.display !== 'none' ? ' Showing ' + _chartMethod + ' only.' : ''); document.getElementById('chartSummary').textContent = spec.summary; drawSeries(cv, spec); return; }
   const { pts, summary } = await chartPoints(view);
   if (_chartView !== view || !document.getElementById('chartCanvas')) return;      // the user moved on meanwhile
-  document.getElementById('chartNote').textContent = def[2];
+  document.getElementById('chartNote').textContent = def[2] + (_chartMethod && view !== 'left' ? ' Showing ' + _chartMethod + ' only.' : '');
   document.getElementById('chartSummary').textContent = summary;
   _chartPts = pts;
   const css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
@@ -17013,7 +17284,7 @@ async function drawChart() {
   const doneBand = view === 'stands' || view === 'last' ? 22 : 0;   // a band above the scale: fully factored, or never run
   const X = (n) => L + (n - nMin) / (nMax - nMin) * (W - L - R);
   const Y = (y) => H - B - (y - yMin) / (yMax - yMin) * (H - T - B - doneBand);
-  _chartGeom = { X, Y, log, doneBand, T };
+  _chartGeom = { X, Y, log, doneBand, T, series: null };
   // axes
   ctx.strokeStyle = col('--border2'); ctx.fillStyle = col('--text-dim'); ctx.font = '11px IBM Plex Mono, monospace'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(L, T); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
@@ -17025,7 +17296,7 @@ async function drawChart() {
   else { for (const v of niceTicks(yMin, yMax, 7)) { if (v > yMax) continue; const y = Y(v); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(String(v), L - 7, y + 4); } }
   ctx.save(); ctx.translate(14, (T + H - B) / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
   ctx.fillText(view === 'stands' ? 'digits ruled out' : view === 'left' ? 'digits left' : view === 'value' ? '% odds per core-hour' : view === 'last' ? 'days since the last run' : 'CPU hours', 0, 0); ctx.restore();
-  if (doneBand) { const never = view === 'last'; ctx.fillStyle = never ? col('--surface2') : col('--green-dim'); ctx.fillRect(L + 1, T, W - L - R - 1, doneBand - 4); ctx.fillStyle = never ? col('--text-dim') : col('--green'); ctx.textAlign = 'right'; ctx.fillText(never ? 'never run' : 'fully factored', W - R - 6, T + 12); }
+  if (doneBand) { const never = view === 'last'; ctx.fillStyle = never ? col('--surface2') : col('--green-dim'); ctx.fillRect(L + 1, T, W - L - R - 1, doneBand - 4); ctx.fillStyle = never ? col('--text-dim') : col('--green'); ctx.textAlign = 'right'; ctx.fillText(never ? 'no dated ' + (_chartMethod ? _chartMethod + ' ' : '') + 'run' : 'fully factored', W - R - 6, T + 12); }
   // a legend of the marks, drawn in the chart, where a view has more than one kind
   const legend = view === 'ahead' || view === 'value' ? [['sq', 'ECM', CHART_COL.ECM], ['ci', 'P-1', CHART_COL['P-1']], ['tr', 'P+1', CHART_COL['P+1']]]
     : view === 'stands' ? [['sq', 'has runs', CHART_COL.ECM], ['ci', 'sieve only', col('--text-muted')]] : view === 'left' ? [['sq', 'factors known', CHART_COL.ECM], ['ci', 'none known', col('--text-muted')]]
@@ -17040,6 +17311,56 @@ async function drawChart() {
   }
   ctx.globalAlpha = 1;
 }
+// Scatter, bars or lines on any x: n, a date, or a size. Keeps what it drew in
+// _chartGeom for the hover.
+function drawSeries(cv, spec) {
+  const css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
+  const ctx = cv.getContext('2d'), W = cv.width, H = cv.height, L = 58, R = 12, T = 14, B = 34;
+  ctx.clearRect(0, 0, W, H);
+  const items = spec.kind === 'scatter' ? spec.pts : spec.kind === 'bars' ? spec.bars : spec.lines.flatMap(l => l.pts);
+  const xraw = (p) => p.x != null ? p.x : p.n, xv = spec.x.log ? (p) => Math.log10(Math.max(1, xraw(p))) : xraw;
+  let xLo = spec.x.lo != null ? spec.x.lo : (items.length ? Math.min(...items.map(xv)) : 0), xHi = spec.x.hi != null ? spec.x.hi : (items.length ? Math.max(...items.map(xv)) : 1);
+  if (spec.x.log && spec.x.lo == null) { xLo = Math.floor(xLo); xHi = Math.ceil(xHi); } if (xHi <= xLo) xHi = xLo + 1;
+  const log = !!spec.y.log, yOf = (v) => log ? Math.log10(Math.max(v, 1e-3)) : v;
+  const yv = spec.kind === 'bars' ? spec.bars.map(b => Math.max(spec.cumulative ? b.cum : 0, b.outline || 0, b.parts.reduce((a, p) => a + p.v, 0))) : items.map(p => p.y);
+  let yMin = log ? Math.floor(Math.min(...(yv.length ? yv : [1]).map(yOf))) : 0, yMax = yv.length ? Math.max(...yv.map(yOf)) : 1;
+  if (log) { yMax = Math.ceil(yMax); if (spec.y.one) { yMin = Math.min(yMin, -1); yMax = Math.max(yMax, 1); } } else { const tk = niceTicks(0, yMax * 1.05 || 1, 5), step = tk.length > 1 ? tk[1] - tk[0] : 1; yMax = Math.ceil((yMax * 1.05 || 1) / step) * step; }
+  if (yMax <= yMin) yMax = yMin + 1;
+  const X = (x) => L + (x - xLo) / (xHi - xLo) * (W - L - R), Y = (y) => H - B - (yOf(y) - yMin) / (yMax - yMin) * (H - T - B);
+  _chartGeom = { X, Y, log, doneBand: 0, T, series: spec, items };
+  ctx.strokeStyle = col('--border2'); ctx.fillStyle = col('--text-dim'); ctx.font = '11px IBM Plex Mono, monospace'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(L, T); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
+  ctx.textAlign = 'center';
+  if (spec.x.ticks) { for (const [v, label] of spec.x.ticks) { const x = X(v); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(label, x, H - B + 16); } }
+  else if (spec.x.time && spec.x.days) { const n = Math.max(1, Math.round((xHi - xLo) / 86400)), step = Math.max(1, Math.ceil(n / 8)); for (let d = 0; d <= n; d += step) { const t = xLo + d * 86400, x = X(t); if (x > W - R - 24) break; ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(new Date(t * 1000).toISOString().slice(5, 10), x, H - B + 16); } }
+  else if (spec.x.time) { const months = monthsBetween(monthOf(xLo), monthOf(xHi)), step = Math.max(1, Math.ceil(months.length / 8));
+    months.forEach((ym, i) => { if (i % step) return; const x = X(monthStart(ym)); if (x < L || x > W - R - 24) return; ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(ym, x, H - B + 16); }); }
+  else if (spec.x.log) { for (let e = Math.ceil(xLo); e <= xHi; e++) { const x = X(e); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(pow10Label(e), x, H - B + 16); } }
+  else for (const v of niceTicks(xLo, xHi, 8)) { if (v < xLo || v > xHi) continue; const x = X(v); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.fillText(v.toLocaleString(), x, H - B + 16); }
+  ctx.fillText(spec.x.label, (L + W - R) / 2, H - 4);
+  ctx.textAlign = 'right';
+  if (log) for (let e = yMin; e <= yMax; e++) { const y = Y(Math.pow(10, e)); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(pow10Label(e), L - 7, y + 4); }
+  else for (const v of niceTicks(yMin, yMax, 6)) { if (v > yMax) continue; const y = Y(v); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.fillText(v.toLocaleString(), L - 7, y + 4); }
+  if (spec.y.line > 0) { const y = Y(spec.y.line); ctx.strokeStyle = col('--text-muted'); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke(); ctx.setLineDash([]); }
+  if (spec.y.one && log) { const y = Y(1); ctx.strokeStyle = col('--text-muted'); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke(); ctx.setLineDash([]); }
+  ctx.save(); ctx.translate(14, (T + H - B) / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center'; ctx.fillStyle = col('--text-dim'); ctx.fillText(spec.y.label, 0, 0); ctx.restore();
+  if (spec.legend && spec.legend.length) { let lx = W - R - 8; const ly = spec.kind === 'lines' ? H - B - 8 : T + 12; ctx.textAlign = 'right'; ctx.lineWidth = 1.2;   // lines climb to the top right: their legend sits low
+    for (const [m, name, c] of spec.legend.slice().reverse()) { ctx.fillStyle = col('--text-dim'); ctx.fillText(name, lx, ly); lx -= ctx.measureText(name).width + 9; ctx.fillStyle = c; ctx.strokeStyle = c;
+      if (m === 'bar') ctx.fillRect(lx - 4, ly - 8, 8, 8); else if (m === 'box') ctx.strokeRect(lx - 4, ly - 8, 8, 8); else chartMark(ctx, m, lx, ly - 4); lx -= 14; } }
+  ctx.globalAlpha = 0.85;
+  if (spec.kind === 'scatter') { for (const p of spec.pts) { ctx.fillStyle = p.c; ctx.strokeStyle = p.c; ctx.lineWidth = 1.2; chartMark(ctx, p.m || 'sq', X(xv(p)), Y(p.y)); } }
+  else if (spec.kind === 'bars') {
+    const n = spec.bars.length, bw = Math.max(2, (W - L - R) / Math.max(1, n) * 0.7), step = n > 1 ? (X(xv(spec.bars[1])) - X(xv(spec.bars[0]))) : bw;
+    for (const b of spec.bars) { const x0 = X(xv(b)) + (spec.x.time ? step * 0.15 : -bw / 2), w = spec.x.time ? step * 0.7 : bw; let y0 = Y(0);
+      let acc = 0; for (const part of b.parts) { if (!(part.v > 0)) continue; acc += part.v; const y1 = Y(acc); ctx.fillStyle = part.c; ctx.fillRect(x0, y1, w, y0 - y1); y0 = y1; }
+      if (b.outline > 0) { ctx.strokeStyle = col('--text-dim'); ctx.lineWidth = 1; ctx.strokeRect(x0 - 1, Y(b.outline), w + 2, Y(0) - Y(b.outline)); } }
+    if (spec.cumulative) { ctx.strokeStyle = col('--text'); ctx.lineWidth = 1.5; ctx.beginPath(); spec.bars.forEach((b, i) => { const x = X(xv(b)) + step * 0.5, y = Y(b.cum); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }); ctx.stroke(); }
+  } else { for (const ln of spec.lines) { ctx.strokeStyle = ln.c; ctx.lineWidth = 1.5; ctx.beginPath(); ln.pts.forEach((p, i) => { const x = X(xv(p)), y = Y(p.y); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }); ctx.stroke();
+      if (ln.m && ln.pts.length) { ctx.fillStyle = ln.c; const q = ln.pts[ln.pts.length - 1]; chartMark(ctx, ln.m, X(xv(q)), Y(q.y)); } } }
+  ctx.globalAlpha = 1;
+  _chartPts = spec.kind === 'scatter' ? spec.pts : [];
+}
+const pow10Label = (e) => e < 0 ? String(Math.pow(10, e)) : e < 3 ? String(Math.pow(10, e)) : e < 6 ? Math.pow(10, e - 3) + 'k' : e < 9 ? Math.pow(10, e - 6) + 'M' : Math.pow(10, e - 9) + 'G';
 function niceTicks(lo, hi, want) {
   const span = hi - lo || 1, raw = span / want, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
   const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag, out = [];
@@ -17047,9 +17368,15 @@ function niceTicks(lo, hi, want) {
   return out;
 }
 function chartNearest(ev) {
-  const cv = document.getElementById('chartCanvas'); if (!cv || !_chartGeom || !_chartPts.length) return null;
+  const cv = document.getElementById('chartCanvas'); if (!cv || !_chartGeom || (!_chartPts.length && !_chartGeom.series)) return null;
   const rect = cv.getBoundingClientRect(), x = (ev.clientX - rect.left) * cv.width / rect.width, y = (ev.clientY - rect.top) * cv.height / rect.height;
-  const { X, Y, log, doneBand, T } = _chartGeom;
+  const { X, Y, log, doneBand, T, series } = _chartGeom;
+  if (series) {   // a bar, a line's point or a dot of one of the eight series views: nearest by x, then y
+    let best = null, bd = Infinity; const xraw = (p) => p.x != null ? p.x : p.n, xv = series.x.log ? (p) => Math.log10(Math.max(1, xraw(p))) : xraw;
+    const list = series.kind === 'bars' ? series.bars : series.kind === 'lines' ? series.lines.flatMap(l => l.pts) : series.pts;
+    for (const p of list) { const px = X(xv(p)), py = series.kind === 'bars' ? y : Y(p.y); const d = (px - x) * (px - x) + (py - y) * (py - y); if (d < bd) { bd = d; best = p; } }
+    return best && (series.kind === 'bars' ? bd < 900 : bd < 144) ? best : null;
+  }
   let best = null, bd = 144;
   for (const p of _chartPts) { if (p.past) continue; const px = X(p.n), py = p.y < 0 ? T + (doneBand - 4) / 2 : Y(log ? Math.log10(Math.max(p.y, 1e-3)) : p.y); const d = (px - x) * (px - x) + (py - y) * (py - y); if (d < bd) { bd = d; best = p; } }
   return best;
