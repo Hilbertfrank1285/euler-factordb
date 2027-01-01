@@ -7340,30 +7340,6 @@ function pm1ShellLines() {
 // user-chosen count (asked for at export time, default/remembered value 1000).
 // Wrap a single core's run lines in the standard header/footer (Windows, one core).
 
-function singleBatchText(lines, importFile, runs) {
-  const dateStr = new Date().toISOString().slice(0,10);
-  const totalSec = runs.reduce((s, r) => s + (r.cpuTime || 0), 0);
-  const header =
-    '@echo off\r\n' +
-    'rem GMP-ECM run list (batch) - ' + runs.length + ' best-value runs - ' + dateStr + '\r\n' +
-    'rem Est. total: ' + fmtCpuTime(totalSec) + ' on one core. ecm.exe must be in this folder / on PATH.\r\n' +
-    'rem Requires ecm_numbers.txt (downloaded alongside this file) in the SAME folder —\r\n' +
-    'rem each run reads its number from there instead of embedding it on the command\r\n' +
-    'rem line, since Windows caps a single command line at 8191 characters and E(n)\r\n' +
-    'rem values can run into the tens of thousands of digits.\r\n' +
-    'rem Writes ' + importFile + ' (load into the app via "Import ECM results").\r\n' +
-    'rem If you Ctrl+C early, everything kept so far is already in ' + importFile + '.\r\n\r\n';
-  const footer =
-    '\r\necho.\r\n' +
-    'findstr /C:"Found" /C:"Factor found" ' + importFile + ' > ecm_factors.log\r\n' +
-    'echo ============================================================\r\n' +
-    'echo Done (or stopped). Factors: ecm_factors.log\r\n' +
-    'echo IMPORTANT: do NOT re-run this .bat to resume - import ' + importFile + '\r\n' +
-    'echo into the app, then Export runs again for the reduced list.\r\n' +
-    'echo ============================================================\r\n' +
-    'pause\r\n';
-  return header + lines.join('\r\n') + footer;
-}
 
 // "How much work?" answered as a COUNT or as a DURATION.
 //
@@ -7558,56 +7534,56 @@ function ecmBatchParts(o) {
   return P;
 }
 
-// PURE: the files one machine's share of an ECM export was written under. Linux: one
-// batch file per machine (ecmBatchParts), which writes per-core workers and results.
-// Windows: a one-core export uses the plain names; anything more is per machine and core.
-function ecmMachineFiles(cores, m, ext) {
-  const single = cores.reduce((x, y) => x + y, 0) === 1;
-  const k = cores[m - 1];
-  if (ext === '.sh') return { k, batch: 'ecm_batch_m' + m + '.sh', worker: 'ecm_worker_m' + m + '_c*.sh',
-                              results: 'ecm_import_m' + m + '_c*.txt', files: 1 };
-  return single
-    ? { k, numbers: 'ecm_numbers.txt', worker: 'ecm_runs' + ext, results: 'ecm_import.txt', files: 2 }
-    : { k, numbers: 'ecm_numbers_m' + m + '_c*.txt', worker: 'ecm_worker_m' + m + '_c*' + ext,
-        results: 'ecm_import_m' + m + '_c*.txt', files: k * 2 };
+// Windows: ONE file per machine as well (since 1 Jan 2027) — a launcher with every
+// core's numbers file and worker embedded after its last command, between "::>> name"
+// and "::<<" lines. Run, it has PowerShell read it back and write those files beside
+// it, then opens one window per core. cmd.exe never reads past "exit /b", so the
+// numbers' lines, far beyond its 8,191 characters, are never parsed by it; "::" lines
+// are labels to it anyway. Before: a launcher plus a numbers file and a worker per
+// core — 25 files for 12 cores, to be kept together by hand (and RUN_ON_SERVER_WINDOWS.txt).
+const ECM_BAT_OPEN = '::>> ', ECM_BAT_CLOSE = '::<<';
+function ecmBatchPartsWin(o) {
+  const m = o.machine, EOL = '\r\n';
+  for (const c of o.cores) for (const l of c.workerText.split(/\r?\n/)) if (l === ECM_BAT_CLOSE || l.startsWith(ECM_BAT_OPEN)) throw new Error('a worker script holds the batch delimiter');
+  const P = [[
+    '@echo off',
+    'rem GMP-ECM batch - machine ' + m + ' of ' + o.machines + ' - ' + o.cores.length + ' worker(s), ' + o.runs + ' runs - ' + o.date,
+    'rem Put it in a folder with ecm.exe (or have ecm.exe on PATH) and run it: double-click, or',
+    'rem in a Command Prompt there:  ' + o.name,
+    'rem It writes its numbers files and worker scripts beside itself and opens one window per',
+    'rem core. Each writes ecm_import_m' + m + '_cN.txt; when the windows are done, load ALL',
+    'rem ecm_import_m' + m + '_c*.txt into the app ("Import ECM results" takes them at once).',
+    'rem Do NOT run it again to resume: import the results, then Export ECM again.',
+    'rem (GMP-ECM for Windows: a build from https://gitlab.inria.fr/zimmerma/ecm)',
+    'setlocal',
+    'cd /d "%~dp0"',
+    'rem A batch started over a running one would replace the numbers files under it.',
+    'tasklist /fi "imagename eq ecm.exe" 2>nul | find /i "ecm.exe" >nul && (echo GMP-ECM is still running here - let it finish or close its windows, and import its results first. & pause & exit /b 3)',
+    'if not exist ecm.exe (where ecm.exe >nul 2>nul || (echo ecm.exe not found - put it in this folder. & pause & exit /b 1))',
+    'set "ECMBAT=%~f0"',
+    'set "ECMDIR=%~dp0"',
+    'powershell -NoProfile -Command "$o=$null; foreach ($l in [IO.File]::ReadAllLines($env:ECMBAT)) { if ($l.StartsWith(\'' + ECM_BAT_OPEN + '\')) { if ($o) { $o.Close() }; $o=[IO.StreamWriter]::new([IO.Path]::Combine($env:ECMDIR, $l.Substring(' + ECM_BAT_OPEN.length + ')), $false, [Text.UTF8Encoding]::new($false)) } elseif ($l -eq \'' + ECM_BAT_CLOSE + '\') { if ($o) { $o.Close(); $o=$null } } elseif ($o) { $o.WriteLine($l) } }; if ($o) { $o.Close() }"',
+    'if errorlevel 1 (echo Could not write the worker files here. & pause & exit /b 1)',
+    ...o.cores.map(c => 'start "ECM m' + m + ' core ' + c.lc + '" cmd /c ' + c.worker),
+    'echo Started ' + o.cores.length + ' worker window(s) on machine ' + m + ', ' + o.runs + ' runs. Each writes ecm_import_m' + m + '_cN.txt.',
+    'exit /b 0',
+    ''].join(EOL)];
+  for (const c of o.cores) {
+    P.push(ECM_BAT_OPEN + c.numbers + EOL);
+    for (const piece of c.numbersParts()) P.push(piece);
+    P.push(ECM_BAT_CLOSE + EOL);
+    P.push(ECM_BAT_OPEN + c.worker + EOL + c.workerText + (c.workerText.endsWith(EOL) ? '' : EOL) + ECM_BAT_CLOSE + EOL);
+  }
+  return P;
 }
 
-// RUN_ON_SERVER_WINDOWS.txt: how to run a Windows export — one section per machine.
-// (A Linux export needs none since 17 Dec 2026: its batch file says it, and the summary.) It used machine
-// 1's file names with the TOTAL core count, so for "24,16,8" it copied only machine
-// 1's files, expected 96 where 48 exist, started workers 1–48 on a 24-core box, and
-// never mentioned machines 2 and 3.
-function windowsNotes(cores, ext) {
-  const multi = cores.length > 1;
-  const header = (m, k) => {
-    if (!multi) return [];
-    const h = 'MACHINE ' + m + ' OF ' + cores.length + ' — ' + k + ' CORE' + (k === 1 ? '' : 'S');
-    return [h, '-'.repeat(h.length), ''];
-  };
-  const closing = [
-    'Do NOT re-run these scripts to resume. Import the results first, then Export',
-    'ECM again — the app recomputes what is still worth doing and the next list',
-    'will be shorter.',
-  ];
-  const blocks = cores.map((_, i) => {
-    const f = ecmMachineFiles(cores, i + 1, ext);
-    return [...header(i + 1, f.k),
-      '1. Copy ' + f.numbers + ' and ' + f.worker + ' to the target machine',
-      '   (' + f.files + ' files). Any shared folder or USB stick will do.',
-      '',
-      '2. Install GMP-ECM if it is not there. There is no package manager, so take a',
-      '   build from https://gitlab.inria.fr/zimmerma/ecm and put ecm.exe beside the',
-      '   scripts, or anywhere on PATH.',
-      '',
-      '3. Start one worker per core, each in its own window:',
-      ...Array.from({ length: f.k }, (_, c) => '     start "" ' + f.worker.replace('*', String(c + 1))),
-      '',
-      '4. When they finish, copy ' + f.results + ' back and use',
-      '   "Import ECM results" in the app. It takes all of them at once.',
-      ''];
-  });
-  return ['RUNNING THESE ON ANOTHER WINDOWS MACHINE', '========================================', '',
-          ...blocks.flat(), ...closing].join('\r\n') + '\r\n';
+// PURE: the files one machine's share of an ECM export was written under: one batch
+// file per machine (ecmBatchParts, ecmBatchPartsWin), which writes per-core workers
+// and results.
+function ecmMachineFiles(cores, m, ext) {
+  const k = cores[m - 1];
+  return { k, batch: 'ecm_batch_m' + m + ext, worker: 'ecm_worker_m' + m + '_c*' + ext,
+           results: 'ecm_import_m' + m + '_c*.txt', files: 1 };
 }
 
 // PURE: a server login safe to put into a command — user@host and nothing else —
@@ -7646,11 +7622,10 @@ function ecmRunSteps(isSh, cores, ext, opts) {
           cmd: 'scp "' + login + ':~/ecm/' + f.results + '" .' });
     } else {
       out.push(
-        { label: 'Copy ' + f.numbers + ' and ' + f.worker + ' to the machine (' + f.files + ' files) — a shared folder or USB stick will do.' },
-        { label: 'Install GMP-ECM if it is not there: take a build from https://gitlab.inria.fr/zimmerma/ecm and put ecm.exe beside the scripts, or anywhere on PATH.' },
-        { label: 'Start one worker per core, each in its own window — in a Command Prompt in that folder (not PowerShell):',
-          cmd: k === 1 ? 'start "" ' + f.worker.replace('*', '1') : 'for /L %i in (1,1,' + k + ') do start "" ' + f.worker.replace('*', '%i') },
-        { label: 'When they finish, copy ' + f.results + ' back.' });
+        { label: 'Copy ' + f.batch + ' to the machine (one file — a shared folder or USB stick will do), into a folder holding ecm.exe. Install GMP-ECM if it is not there: a build from https://gitlab.inria.fr/zimmerma/ecm, ecm.exe beside the batch or anywhere on PATH.' },
+        { label: 'Run it — double-click, or in a Command Prompt in that folder (not PowerShell). It writes its ' + k + ' worker' + (k === 1 ? '' : 's') + ' beside itself and opens one window per core:',
+          cmd: f.batch },
+        { label: 'When the windows are done, copy ' + f.results + ' back.' });
     }
   });
   return out;
@@ -7966,10 +7941,14 @@ const EXPORT_PREFS = {
   cores: 'eulerFDB_exportCores_v1', platform: 'eulerFDB_exportPlatform_v1', login: 'eulerFDB_serverLogin_v1',
 };
 // PURE: the form's starting values, from what `get` (localStorage.getItem) holds.
-function exportFormDefaults(get) {
+// "Which entries" comes filled in with the whole range (0-35000: every entry the page
+// knows, top = _maxLoadedN()) rather than blank, so what "all" is stands there and a
+// narrower range is an edit of it. It is not remembered: an export narrowed to
+// 0-1000 would otherwise make the next one small without anyone asking for that.
+function exportFormDefaults(get, top) {
   const v = (k, d) => { try { const x = get(EXPORT_PREFS[k]); return x == null ? d : String(x); } catch (e) { return d; } };
   return {
-    cap: v('cap', '1000'), range: '', weight: v('weight', '1'),
+    cap: v('cap', '1000'), range: top > 0 ? '0-' + top : '', weight: v('weight', '1'),
     queue: v('queue', 'add') === 'replace' ? 'replace' : 'add', cores: v('cores', ''),
     platform: v('platform', 'bat') === 'sh' ? 'linux' : 'win', login: v('login', ''), rank: '1',
   };
@@ -7998,6 +7977,8 @@ function readExportForm(f, ctx) {
   if (budget.kind === 'unknown') errors.cap = 'Not understood: "' + budget.text + '". A number of runs (400) or of CPU time (8h, 90m, 2d).';
   const range = parseExportRange(f.range);
   if (!range) errors.range = 'Blank for all, an E(n) range such as 500-600, or <t20.';
+  // The whole range, as the form fills it in, means all — no "[E(0)–E(35000) only]".
+  else if (range.min <= 0 && ctx.top > 0 && range.max >= ctx.top) { range.min = -Infinity; range.max = Infinity; }
   const w = parseFloat(String(f.weight == null ? '' : f.weight).trim());
   if (!isFinite(w)) errors.weight = 'A number: 1 for no preference, 2 to count them twice, 0 to leave them out.';
   const coresText = String(f.cores == null ? '' : f.cores).trim();
@@ -8033,7 +8014,7 @@ function exportFormHtml(d, ctx) {
   return `<form class="export-form" novalidate>
     <div class="ef-title">Export ECM runs</div>
     ${text('cap', 'How much work', d.cap, '400 = that many runs, best first · 8h, 90m, 2d = as many as fit in that CPU time')}
-    ${text('range', 'Which entries', d.range, 'blank = all · 500-600 = an E(n) range · <t20 = entries whose ECM is below t20')}
+    ${text('range', 'Which entries', d.range, 'as filled in (or blank) = all · 500-600 = an E(n) range · <t20 = entries whose ECM is below t20')}
     ${text('weight', 'Weight for entries nothing is known about', d.weight, '1 = no preference · 2 = count them twice · 0 = leave them out')}
     ${text('cores', 'Cores per machine', d.cores, '8 = one machine · 24,16,8 = three machines · blank = one core')}
     ${ctx.held ? radios('queue', 'Queued runs', d.queue, [['add', 'add — for another machine'], ['replace', 'replace — it is stopped or done']],
@@ -8100,7 +8081,7 @@ async function exportNextRuns() {
   const held = visitor ? [] : activeBatches(loadQueue(), Date.now());
   const storedCap = (() => { try { return localStorage.getItem(EXPORT_PREFS.cap); } catch (e) { return null; } })();
   const form = await askExportSettings({
-    defaults: exportFormDefaults((k) => localStorage.getItem(k)), visitor, held: held.length > 0,
+    defaults: exportFormDefaults((k) => localStorage.getItem(k), _maxLoadedN()), visitor, held: held.length > 0, top: _maxLoadedN(),
     heldLines: held.map(b => {
       const ents = new Set(b.runs.map(r => r[0])).size, done = (b.done || []).length;
       return 'exported ' + String(b.at).slice(0, 10) + ' — ' + b.runs.length.toLocaleString() + ' runs on '
@@ -8449,7 +8430,7 @@ async function exportNextRuns() {
     ] : [
       '@echo off',
       'rem Worker - machine ' + machine + ' core ' + lc + ' - ' + myRuns.length + ' runs - ' + dateStr,
-      'rem Requires ' + numbersFile + ' (downloaded alongside this file) in the SAME folder.',
+      'rem Written by ecm_batch_m' + machine + '.bat beside ' + numbersFile + ', which it reads.',
       'title ECM m' + machine + ' core ' + lc,
       '',
     ];
@@ -8468,15 +8449,7 @@ async function exportNextRuns() {
     return w.join(EOL) + EOL;
   };
 
-  if (!multi && !isSh) {
-    // Windows, one core: one simple batch.
-    const importFile = 'ecm_import.txt';
-    const numbersFile = 'ecm_numbers.txt';
-    const lines = [];
-    coreRuns[0].forEach((r, i) => lines.push(...runLinesFor(r, (i+1)+'/'+coreRuns[0].length, coreRuns[0].length, importFile, numbersFile, i)));
-    filesToDownload.push({ name: numbersFile, text: numbersParts(coreRuns[0]) });
-    filesToDownload.push({ name: 'ecm_runs' + ext, text: singleBatchText(lines, importFile, coreRuns[0]) });
-  } else {
+  {
     coresPerMachine.forEach((cores, mi) => {
       const machine = mi + 1;
       // This machine's global core indices.
@@ -8492,34 +8465,12 @@ async function exportNextRuns() {
                    worker: 'ecm_worker_m' + machine + '_c' + lc + ext,
                    workerText: workerFor(machine, lc, coreRuns[gi], numbers, importFile) };
         });
-      if (isSh) {
-        // Linux: ONE file per machine, holding all of it (ecmBatchParts).
-        if (!mine.length) return;
-        const name = 'ecm_batch_m' + machine + '.sh';
-        filesToDownload.push({ name, text: () => ecmBatchParts({ machine, machines: coresPerMachine.length, name, date: dateStr, batchId, login,
-                                                                  runs: mine.reduce((a, c) => a + c.runs.length, 0), cores: mine }) });
-        return;
-      }
-      // Windows: a launcher per machine that opens one window per core, and each core's
-      // numbers file and worker beside it.
-      const head = [
-        '@echo off',
-        'rem GMP-ECM launcher - machine ' + machine + ' of ' + coresPerMachine.length + ' - ' + cores + ' cores - ' + dateStr,
-        'rem Launches ' + cores + ' parallel ecm windows (one per core). ecm.exe must be',
-        'rem in this folder / on PATH. Each core writes its own ecm_import_m' + machine + '_cN.txt.',
-        'rem When all windows finish: load ALL ecm_import_m' + machine + '_c*.txt into the app',
-        'rem ("Import ECM results"), or combine them first (copy /b ecm_import_m' + machine + '_c*.txt ecm_import.txt).',
-        'rem Do NOT re-run to resume - import the results, then Export runs again.',
-        '',
-        ...mine.map(c => 'start "ECM m' + machine + ' core ' + c.lc + '" cmd /c ' + c.worker),
-        'echo Launched ' + mine.length + ' core window(s) on machine ' + machine + (mine.length < cores ? ' (' + (cores - mine.length) + ' had no runs)' : '') + '.',
-        'echo Each writes ecm_import_m' + machine + '_cN.txt - import them when done.',
-      ];
-      filesToDownload.push({ name: 'ecm_runs_machine' + machine + ext, text: head.join(EOL) + EOL });
-      for (const c of mine) {
-        filesToDownload.push({ name: c.numbers, text: c.numbersParts });
-        filesToDownload.push({ name: c.worker, text: c.workerText });
-      }
+      // ONE file per machine, holding all of it (ecmBatchParts; ecmBatchPartsWin).
+      if (!mine.length) return;
+      const name = 'ecm_batch_m' + machine + ext;
+      const o = { machine, machines: coresPerMachine.length, name, date: dateStr, batchId, login,
+                  runs: mine.reduce((a, c) => a + c.runs.length, 0), cores: mine };
+      filesToDownload.push({ name, text: () => (isSh ? ecmBatchParts(o) : ecmBatchPartsWin(o)) });
     });
   }
 
@@ -8679,10 +8630,10 @@ async function exportNextRuns() {
     sum.push('  ecm_import_m*_c*.txt files back. The batch file says the rest at its top.');
   } else {
     sum.push('HOW TO RUN (Windows):');
-    sum.push('  1. Put every downloaded file in one folder, with ecm.exe.');
-    sum.push(multi ? '  2. Run ecm_runs_machine1.bat (opens one window per core).'
-                   : '  2. Run ecm_runs.bat.');
-    sum.push('  3. When done, import the ecm_import*.txt file(s) into the app.');
+    sum.push('  1. Put ' + (coresPerMachine.length > 1 ? 'ecm_batch_mN.bat' : 'ecm_batch_m1.bat') + ' in a folder with ecm.exe and run it: it writes its');
+    sum.push('     workers beside itself and opens one window per core.');
+    sum.push('  2. When the windows are done, import the ecm_import_m*_c*.txt files into the app');
+    sum.push('     (all at once). The batch file says the rest at its top.');
   }
   const summaryText = sum.join('\n') + '\n';
   filesToDownload.push({ name: 'ecm_runs_summary.txt', text: summaryText });
@@ -8699,8 +8650,6 @@ async function exportNextRuns() {
   // Written with the REAL file names and core count, so it can be pasted rather
   // than adapted. A generic note would have to be translated every time, which is
   // where mistakes come from.
-  if (!isSh) filesToDownload.push({ name: 'RUN_ON_SERVER_WINDOWS.txt', text: windowsNotes(coresPerMachine, ext) });
-
   // Download every generated file, staggered — browsers block/drop downloads fired
   // in the same tick.
   filesToDownload.forEach((f, i) => setTimeout(() => {
@@ -8753,7 +8702,7 @@ async function exportNextRuns() {
   showRunDialog('ECM runs exported', msg + '.', ecmRunSteps(isSh, coresPerMachine, ext, { login, localWin }),
     'Then use Import ECM results in the app — it takes all of them at once. Do NOT re-run the scripts to resume: '
       + 'import first, then Export ECM again — the next list is recomputed, and shorter. These steps are also in '
-      + (isSh ? 'ecm_runs_summary.txt and at the top of the batch file' : 'RUN_ON_SERVER_WINDOWS.txt') + '.');
+      + 'ecm_runs_summary.txt and at the top of the batch file.');
  } catch (err) {
   console.error('exportNextRuns failed:', err);
   alert('Export failed: ' + err.message);
