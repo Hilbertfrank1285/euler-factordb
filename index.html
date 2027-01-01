@@ -7251,7 +7251,10 @@ const SH_IMP  = 'Input number|Using B1|Run [0-9]+ out of|Step [0-9] took|Found .
 // end, and a run whose reader was a part of the script would lose its output there.
 // So what came of a run is read afterwards — from the import file and the exit status.
 function pm1ShellLines() {
-  const filt = "grep -E --line-buffered '" + SH_KEEP + "' | tee >(cat >&2) | grep -E --line-buffered '" + SH_IMP + "' >> \"$imp\"";
+  // Into the import file through fd 3, opened once by the worker (see workerFor): a
+  // file moved away under a running worker (a batch sent over it) goes on receiving
+  // its lines, and the file that took its name never gets any.
+  const filt = "grep -E --line-buffered '" + SH_KEEP + "' | tee >(cat >&2) | grep -E --line-buffered '" + SH_IMP + "' >&3";
   return [
     '# -- P-1 keeps its stage 1 ---------------------------------------------------',
     '# A P-1 run leaves the state of its stage 1 in a file, and the next, higher B1 on',
@@ -7288,15 +7291,16 @@ function pm1ShellLines() {
     '# the largest - and all of them together about 2 GB. Below 1 GB free, none is kept:',
     '# a full disk would cost the results themselves.',
     "pm1_room() { local kb; kb=$(df -Pk \"$PM1_DIR\" 2>/dev/null | awk 'NR==2 { print $4 }'); [ -z \"$kb\" ] || [ \"$kb\" -ge \"${PM1_MIN_FREE_KB:-1048576}\" ]; }",
-    'pm1() {   # pm1 <numbers file> <line> <B1> <state name> <import file>',
-    '  local nums=$1 line=$2 b1=$3 imp=$5 S T at f sz st=0 ran= why=$PM1_OFF',
+    'pm1() {   # pm1 <numbers file> <line> <B1> <state name> <import file> [<length of the line>]',
+    '  local nums=$1 line=$2 b1=$3 imp=$5 len=${6:-} N S T at f sz st=0 ran= why=$PM1_OFF',
+    '  if [ -n "$len" ]; then N=$(numline "$nums" "$line" "$len") || exit 0; else N=$(sed -n "${line}p" "$nums"); fi',
     '  if [ -n "$why" ]; then :',
     '  elif ! { [ -d "$PM1_DIR" ] && [ -w "$PM1_DIR" ]; }; then why="no folder to keep it in ($PM1_DIR)"',
     '  elif ! pm1_room; then why="less than 1 GB free on the disk"',
     '  fi',
     '  if [ -n "$why" ]; then          # the plain run - and the import is told why, so that nobody has to look here',
-    '    echo "# no state: $why" | tee -a "$imp" >&2',
-    '    sed -n "${line}p" "$nums" | "$ECM" -v -pm1 "$b1" 2>&1 | ' + filt,
+    '    note "# no state: $why"',
+    '    printf \'%s\\n\' "$N" | "$ECM" -v -pm1 "$b1" 2>&1 | ' + filt,
     '    return',
     '  fi',
     '  S="$PM1_DIR/pm1_$4.sav"; T="$PM1_DIR/pm1_$4.chk"',
@@ -7305,17 +7309,17 @@ function pm1ShellLines() {
     '  pm1_take "$S" "$T"                          # what a stopped run left is further on',
     '  at=$(pm1_at "$S")',
     '  if [ -n "$at" ] && [ "$at" -le "$b1" ]; then',
-    '    sz=$(wc -c < "$imp")',
+    '    sz=$(wc -c < "$(impnow)")',
     '    "$ECM" -v -pm1 -resume "$S" -chkpnt "$T" "$b1" 2>&1 | ' + filt,
     '    st=${PIPESTATUS[0]}',
     '    # No run came of it - GMP-ECM passes over a file it cannot use, with nothing',
     '    # said and exit status 0, or dies on it: that state goes, and the run is made in full.',
-    "    if tail -c +$((sz + 1)) \"$imp\" | grep -q 'Using B1='; then ran=1; else rm -f \"$S\" \"$T\"; fi",
+    "    if tail -c +$((sz + 1)) \"$(impnow)\" | grep -q 'Using B1='; then ran=1; else rm -f \"$S\" \"$T\"; fi",
     '  fi',
     '  if [ -z "$ran" ]; then',
     '    # (Also where the kept state is beyond this B1: it stays - pm1_take below does',
     '    # not put a checkpoint that is behind it in its place.)',
-    '    sed -n "${line}p" "$nums" | "$ECM" -v -pm1 -chkpnt "$T" "$b1" 2>&1 | ' + filt,
+    '    printf \'%s\\n\' "$N" | "$ECM" -v -pm1 -chkpnt "$T" "$b1" 2>&1 | ' + filt,
     '    st=${PIPESTATUS[1]}',
     '  fi',
     '  pm1_take "$S" "$T"',
@@ -7324,7 +7328,7 @@ function pm1ShellLines() {
     '  # that ended GMP-ECM - 143 for a plain kill, which has that bit set - and says',
     '  # nothing of a find: the state stays.',
     '  if [ "$st" -lt 128 ] && { [ $((st & 2)) -ne 0 ] || [ "$st" -eq 8 ]; }; then rm -f "$S"',
-    '  elif [ "$st" -eq 0 ] && [ "$(pm1_at "$S")" = "$b1" ]; then echo "# kept: P-1 stage 1 to B1=$b1" | tee -a "$imp" >&2',
+    '  elif [ "$st" -eq 0 ] && [ "$(pm1_at "$S")" = "$b1" ]; then note "# kept: P-1 stage 1 to B1=$b1"',
     '  fi',
     '}',
     '',
@@ -7531,10 +7535,16 @@ function ecmBatchParts(o) {
     '',
     'set -u',
     'cd "$(dirname "$0")" || exit 1',
-    'if command -v pgrep >/dev/null 2>&1 && pgrep -x ecm >/dev/null; then',
+    '# Workers between two runs have no ecm process for a moment: the workers themselves are',
+    '# checked too. A batch started over a running one made its workers read the new numbers',
+    '# files under their old labels (1 Jan 2027).',
+    'if command -v pgrep >/dev/null 2>&1 && { pgrep -x ecm >/dev/null || pgrep -f "^bash ecm_worker" >/dev/null; }; then',
     '  echo "GMP-ECM is still running here - stop it and import its results first (py euler.py get)."; exit 3',
     'fi',
     '[ -x ./ecm ] || command -v ecm >/dev/null 2>&1 || { echo "GMP-ECM is not installed: sudo apt-get install -y gmp-ecm"; exit 1; }',
+    '# This batch\'s mark. Each worker checks it before every run and stops when another batch',
+    '# has replaced the files (its own numbers file is then gone or another\'s).',
+    'echo ' + (o.batchId || 'B0') + ' > ecm_batch.id',
     '', ''].join('\n')];
   for (const c of o.cores) {
     P.push('cat > ' + c.numbers + " <<'" + ECM_BATCH_EOF + "'\n");
@@ -7873,6 +7883,21 @@ function releaseQueued(keys) {
     if (!hits.length) return b;
     count += hits.length;
     return Object.assign({}, b, { done: [...done, ...hits] });
+  });
+  if (count) saveQueue(list);
+  return count;
+}
+// A run that came back made on another number never ran for its entry: out of the
+// batch, so the planner may offer it again (it is not "done", and it is not coming).
+function unqueueRuns(keys) {
+  if (!keys || !keys.size) return 0;
+  let count = 0;
+  const list = loadQueue().map(b => {
+    if (b.released || !(b.runs || []).length) return b;
+    const keep = b.runs.filter(r => !keys.has(queueKeyOf(r[0], r[1], r[2])));
+    if (keep.length === b.runs.length) return b;
+    count += b.runs.length - keep.length;
+    return Object.assign({}, b, { runs: keep });
   });
   if (count) saveQueue(list);
   return count;
@@ -8263,6 +8288,7 @@ async function exportNextRuns() {
   const EOL = isSh ? '\n' : '\r\n';
   const ext = isSh ? '.sh' : '.bat';
 
+  const batchId = 'B' + Date.now().toString(36);   // this export's mark, for the batch and its workers
   const dateStr = new Date().toISOString().slice(0,10);
 
   // Build the command lines for ONE run (3 lines: blank, progress echo, the ecm
@@ -8299,7 +8325,8 @@ async function exportNextRuns() {
     return [
       `echo.`,
       `echo [${label}] ${note}`,
-      `powershell -NoProfile -Command "$exe = if (Test-Path .\\ecm.exe) { '.\\ecm.exe' } else { 'ecm.exe' }; Add-Content -Path ${importFile} -Value '# run ${label} ${note}' -Encoding ASCII; $keep='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found|cofactor'; $imp='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found'; (Get-Content -Path ${numbersFile})[${idx}] | & $exe ${args} 2>&1 | ForEach-Object { if ($_ -match $keep) { Write-Host $_; if ($_ -match $imp) { Add-Content -Path ${importFile} -Value $_ -Encoding ASCII } } }"`,
+      `powershell -NoProfile -Command "$exe = if (Test-Path .\\ecm.exe) { '.\\ecm.exe' } else { 'ecm.exe' }; Add-Content -Path ${importFile} -Value '# run ${label} ${note}' -Encoding ASCII; $keep='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found|cofactor'; $imp='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found'; $n = (Get-Content -Path ${numbersFile})[${idx}]; if ($n.Length -ne ${lineLen(r)}) { Write-Host 'Stopped: line ${idx + 1} of ${numbersFile} is not the number this run was written for - the file has been replaced.'; exit 4 }; $n | & $exe ${args} 2>&1 | ForEach-Object { if ($_ -match $keep) { Write-Host $_; if ($_ -match $imp) { Add-Content -Path ${importFile} -Value $_ -Encoding ASCII } } }"`,
+      `if errorlevel 4 exit /b 4`,
     ];
   }
 
@@ -8307,6 +8334,9 @@ async function exportNextRuns() {
   // the ecm pipe) and the same two-stage filter, so the resulting import file is
   // byte-compatible with what the Windows batch produces and the app's importer
   // needs no special handling.
+  // The length of a run's line in the numbers file: the worker checks the line it reads
+  // against it, so a replaced or half-written file can never feed it another number.
+  const lineLen = (r) => (r.val || []).reduce((t, piece) => t + String(piece).length, 0);
   function runLinesSh(r, label, total, importFile, numbersFile, idx) {
     // No -maxmem. Measured with GMP-ECM 7.0.5: under a per-worker cap (2,184 MB) a
     // default-B2 P-1 stage 2 on a 10,000- or 33,000-digit number is REFUSED ("cannot
@@ -8331,14 +8361,14 @@ async function exportNextRuns() {
       return [
         `echo`,
         `echo "[${q(label)}] ${q(note)}"`,
-        `echo '# run ${q(label)} ${q(note)}' >> ${importFile}`,
-        `pm1 ${numbersFile} ${idx + 1} ${b1int(r)} ${r.pm1State} ${importFile}`,
+        `echo '# run ${q(label)} ${q(note)}' >&3`,
+        `pm1 ${numbersFile} ${idx + 1} ${b1int(r)} ${r.pm1State} ${importFile} ${lineLen(r)}`,
       ];
     }
     return [
       `echo`,
       `echo "[${q(label)}] ${q(note)}"`,
-      `echo '# run ${q(label)} ${q(note)}' >> ${importFile}`,
+      `echo '# run ${q(label)} ${q(note)}' >&3`,
       // Both filters are line-buffered: the second used to hold its lines until about
       // 4 KB piled up or the run ended, so the import file showed nothing mid-run, and
       // killing a worker lost the finished curves it held (measured: 3 of 3 lost). Now
@@ -8349,7 +8379,8 @@ async function exportNextRuns() {
       // sed line index is 1-based; idx is 0-based. tee >(cat >&2) echoes the kept
       // lines to the console while the second grep writes the narrower set to the
       // import file — mirroring the Windows Write-Host + Add-Content split.
-      `sed -n '${idx + 1}p' ${numbersFile} | "$ECM" ${args} 2>&1 | grep -E --line-buffered '${keep}' | tee >(cat >&2) | grep -E --line-buffered '${imp}' >> ${importFile}`,
+      `N=$(numline ${numbersFile} ${idx + 1} ${lineLen(r)}) || exit 0`,
+      `printf '%s\\n' "$N" | "$ECM" ${args} 2>&1 | grep -E --line-buffered '${keep}' | tee >(cat >&2) | grep -E --line-buffered '${imp}' >&3`,
     ];
   }
 
@@ -8396,6 +8427,23 @@ async function exportNextRuns() {
       'cd "$(dirname "$0")"',
       'ECM=$([ -x ./ecm ] && echo ./ecm || echo ecm)',
       'command -v "$ECM" >/dev/null 2>&1 || { echo "ERROR: ecm not found. Install: sudo apt-get install -y gmp-ecm"; exit 1; }',
+      '# Before every run: still the batch these files were written for? Another batch sent',
+      '# over this one moves the files away and writes its own under the same names; a run',
+      '# made then would be on another number than its label says.',
+      'BATCH=' + batchId,
+      'STOP=',
+      '# "py euler.py get --finish" asks the worker to stop: the run in progress ends first,',
+      '# its stage 1 is kept and booked, then the worker leaves before the next run.',
+      'trap \'STOP=1\' TERM INT',
+      'mine() { [ -z "$STOP" ] || exit 0; [ "$(cat ecm_batch.id 2>/dev/null)" = "$BATCH" ] && [ -f ' + numbersFile + ' ] || { echo "Stopped: another batch has replaced this one here - nothing more of it runs."; exit 0; }; }',
+      '# The number of a run, from its line of the numbers file - only if it is as long as',
+      '# the number the run was written for; a replaced or half-written file stops the worker.',
+      '# The import file, opened once: every line of this worker goes through fd 3, so a file',
+      '# moved away under it (a batch sent over this one) still gets them, and no other file does.',
+      'exec 3>>' + importFile,
+      'impnow() { readlink /proc/$$/fd/3 2>/dev/null || printf \'%s\\n\' ' + importFile + '; }',
+      'note() { printf \'%s\\n\' "$1" >&3; printf \'%s\\n\' "$1" >&2; }',
+      'numline() { local l; l=$(sed -n "${2}p" "$1"); [ ${#l} -eq "$3" ] && printf \'%s\\n\' "$l" || { echo "Stopped: line $2 of $1 is not the number this run was written for - another batch has replaced the files here." >&2; return 4; }; }',
       '',
       ...(myRuns.some(r => r.method === 'P-1' && r.pm1State) ? pm1ShellLines() : []),
     ] : [
@@ -8406,10 +8454,10 @@ async function exportNextRuns() {
       '',
     ];
     let coreSec = 0;
-    myRuns.forEach((r, i) => { coreSec += r.cpuTime; w.push(...runLinesFor(r, 'm'+machine+'c'+lc+' '+(i+1)+'/'+myRuns.length, myRuns.length, importFile, numbersFile, i)); });
+    myRuns.forEach((r, i) => { coreSec += r.cpuTime; if (isSh) w.push('mine'); w.push(...runLinesFor(r, 'm'+machine+'c'+lc+' '+(i+1)+'/'+myRuns.length, myRuns.length, importFile, numbersFile, i)); });
     if (isSh) {
       w.push('echo');
-      w.push('grep -E "Found|Factor found" ' + importFile + ' > ecm_factors_m' + machine + '_c' + lc + '.log 2>/dev/null');
+      w.push('grep -E "Found|Factor found" "$(impnow)" > ecm_factors_m' + machine + '_c' + lc + '.log 2>/dev/null');
       w.push('echo "Core ' + lc + ' done (~' + fmtCpuTime(coreSec) + '). Import ' + importFile + ' into the app."');
     } else {
       w.push('echo.');
@@ -8448,7 +8496,7 @@ async function exportNextRuns() {
         // Linux: ONE file per machine, holding all of it (ecmBatchParts).
         if (!mine.length) return;
         const name = 'ecm_batch_m' + machine + '.sh';
-        filesToDownload.push({ name, text: () => ecmBatchParts({ machine, machines: coresPerMachine.length, name, date: dateStr, login,
+        filesToDownload.push({ name, text: () => ecmBatchParts({ machine, machines: coresPerMachine.length, name, date: dateStr, batchId, login,
                                                                   runs: mine.reduce((a, c) => a + c.runs.length, 0), cores: mine }) });
         return;
       }
@@ -9894,7 +9942,7 @@ function parseEcmLogBlocks(text) {
   // The batch writes a comment line before each run, e.g. "# run 8 E(202) ... - P+1 - ..."
   // This is the most reliable method+E(n) source since the GMP-ECM [METHOD] header
   // line is filtered out of the compact import file.
-  const reRunComment = /#\s*run\s+(.+?)\s+E\((\d+)\)\s+\d+d\s*-\s*(ECM|P-1|P\+1)\b/;
+  const reRunComment = /#\s*run\s+(.+?)\s+E\((\d+)\)\s+(\d+)d\s*-\s*(ECM|P-1|P\+1)\b/;   // E(n), the digits the run was meant for, the method
   const reStepTime = /Step \d took (\d+)ms/; // real measured time, for the CPU-time summary stat
   // \s+ around the digit count, not a single space.
   //
@@ -9911,7 +9959,7 @@ function parseEcmLogBlocks(text) {
   const reStep  = /Step \d took/; // evidence stage 1 (or later) actually ran, not just startup
   const reStep2 = /Step 2 took/;  // ECM/P±1's stage 2 completed — see pendingSigma below
   let lastMethod = 'ECM', lastMethodKnown = false;
-  let lastCommentN = null;
+  let lastCommentN = null, lastCommentDigits = 0;
   let lastCommentTag = null;
   let totalTimeMs = 0; // real measured CPU time across every Step line in the whole log,
                         // regardless of which block it belongs to or whether that run
@@ -9921,7 +9969,7 @@ function parseEcmLogBlocks(text) {
     let mm;
     // Run-comment line: authoritative method + E(n) for the NEXT block.
     if ((mm = reRunComment.exec(ln))) {
-      lastMethod = mm[3]; lastCommentN = parseInt(mm[2]); lastMethodKnown = true;
+      lastMethod = mm[4]; lastCommentN = parseInt(mm[2]); lastCommentDigits = parseInt(mm[3]) || 0; lastMethodKnown = true;
       // Label looks like "m1c1 1/250" (or just "8" on older single-machine
       // exports) — keep the leading token as the worker-slice tag.
       lastCommentTag = (mm[1].trim().split(/\s+/)[0] || '?').slice(0, 12);
@@ -9941,7 +9989,7 @@ function parseEcmLogBlocks(text) {
         // truncates this line. When that happens we can't BigInt-match the number, so
         // we fall back to the run-comment's E(n) tag (commentN) to identify the owner.
         declaredDigits,
-        method: lastMethod, methodKnown: lastMethodKnown, commentN: lastCommentN, b1: null, b2: null, curves: 0, runNo: 1,
+        method: lastMethod, methodKnown: lastMethodKnown, commentN: lastCommentN, commentDigits: lastCommentDigits, b1: null, b2: null, curves: 0, runNo: 1,
         sigmas: new Set(), pendingSigma: null, factors: new Map(), hadProgress: false,
         timeMs: 0,          // real measured time for THIS run only (calibration input)
         sawStep2: false,    // whether stage 2 completed at all (P±1 completeness check)
@@ -9950,7 +9998,7 @@ function parseEcmLogBlocks(text) {
         tag: lastCommentTag,
       };
       blocks.push(cur);
-      lastCommentN = null; lastCommentTag = null; lastMethodKnown = false; // consumed
+      lastCommentN = null; lastCommentDigits = 0; lastCommentTag = null; lastMethodKnown = false; // consumed
       continue;
     }
     if (!cur) continue;
@@ -10143,6 +10191,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   // Numbers whose attempt list has already been de-duplicated during this import.
   const normalizedKeys = new Set();
   const queueTouched = new Set();   // runs your own results came back for (see releaseQueued)
+  const queueWrong = new Set();     // runs that came back made on another number (see unqueueRuns)
 
   const { blocks, totalTimeMs, noState } = parseEcmLogBlocks(text);
 
@@ -10163,7 +10212,7 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   const cofactorOwnerOf = cofactorOwnerFinder();
   const ecmData = loadECM();
 
-  let runsRecorded = 0, factorsNew = 0, factorsDup = 0, unmatched = 0, fdbCompositeLookups = 0, killedRuns = 0, calibSamples = 0, inFlight = 0, unknownMethod = 0, badBound = 0;
+  let runsRecorded = 0, factorsNew = 0, factorsDup = 0, unmatched = 0, fdbCompositeLookups = 0, killedRuns = 0, calibSamples = 0, inFlight = 0, unknownMethod = 0, badBound = 0, wrongNumber = 0;
   let ecmRuns = 0, pm1Runs = 0, pp1Runs = 0, totalCurves = 0;
   let pm1Continued = 0, pm1Kept = 0;   // P-1 runs taken up from a kept stage 1; states the workers say they kept
   const summary = [];
@@ -10199,6 +10248,13 @@ async function _processEcmLogText(text, sourceLabel, opts) {
       if (nOwner == null) nOwner = cofactorOwnerOf(blk.number);   // maybe we ran a cofactor
     }
     if (opts.only && !opts.only(bi, nOwner)) continue;   // a part you did not accept
+    // The label says which number the run was meant for, and how many digits it has;
+    // GMP-ECM says how many the number it was given has. When they differ, the run was
+    // made on another number — a batch sent over a running one swapped the numbers
+    // files under the workers (1 Jan 2027) — and nothing of it belongs to E(n).
+    if (!opts.ownerOf && blk.commentN != null && blk.commentDigits > 0 && blk.declaredDigits > 0 && Math.abs(blk.declaredDigits - blk.commentDigits) > 1) {
+      wrongNumber++; if (!contrib && blk.method && blk.b1) queueWrong.add(queueKeyOf(blk.commentN, blk.method, parseB1(blk.b1))); continue;
+    }
     if (nOwner == null) {
       const digitsNote = blk.declaredDigits ? blk.declaredDigits + 'd' : blk.number.length + ' chars';
       unmatched++; summary.push('• run on ' + blk.number.slice(0,12) + '… (' + digitsNote + ') — no matching E(n)' + (blk.numberIsClean ? '' : ' (number looked garbled in the log — no run-comment tag to fall back on)'));
@@ -10527,6 +10583,8 @@ async function _processEcmLogText(text, sourceLabel, opts) {
   if (!contrib && noState && noState.size) statsParts.push(pm1NoStateNote(noState));
   if (pp1Runs) statsParts.push(pp1Runs + ' P+1');
   if (killedRuns) statsParts.push(killedRuns + ' interrupted before completing (not counted)');
+  if (wrongNumber) { let unqueued = 0; try { unqueued = !contrib ? unqueueRuns(queueWrong) : 0; } catch (e) { logSwallowed('import/unqueue', e); }
+    statsParts.push(wrongNumber + ' run' + (wrongNumber === 1 ? '' : 's') + ' made on another number than the label says (a batch sent over a running one swapped its files) — not counted' + (unqueued ? '; ' + unqueued + ' taken out of the queue, to be planned again' : '')); }
   if (inFlight) statsParts.push(inFlight + ' P±1 run' + (inFlight === 1 ? '' : 's') + ' still in stage 2 (import again when done)');
   if (badBound) statsParts.push(badBound + ' run' + (badBound === 1 ? '' : 's') + ' skipped: the B1 in the log is not a usable bound');
   if (unknownMethod) statsParts.push(unknownMethod + ' P±1 run' + (unknownMethod === 1 ? '' : 's') + ' skipped: no [P-1]/[P+1] header or run comment says which');
