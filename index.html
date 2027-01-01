@@ -8303,10 +8303,23 @@ async function exportNextRuns() {
     // behaves identically across every PowerShell version) — writing them via two
     // different mechanisms (cmd's ">>" vs PowerShell's default) can silently
     // produce a file that's part one encoding, part another.
+    //
+    // Every line of a batch file goes through cmd's percent expansion first, quotes
+    // or not. A lone % is dropped (the "+3.33%" of every Windows run came back as
+    // "+3.33"); a % with a : later on the same line is worse — cmd takes the text up
+    // to the : for a variable name, finds none of that name, and drops the lot. The
+    // guard's "Stopped:" gave the note's % just that: 300 characters of the PowerShell
+    // line went, its quotes no longer paired, and every run failed to parse (1 Jan 2027).
+    // So a % meant literally is written %%, which cmd turns back into %.
+    // And @( ) around Get-Content: a numbers file of ONE line comes back as a string,
+    // not an array of one, and [0] of a string is its first character — a worker with
+    // a single run would have handed ecm one digit (the length guard now catches that;
+    // before it, the run was booked as made on E(n)).
+    const cmd = (s) => s.replace(/%/g, '%%');
     return [
       `echo.`,
-      `echo [${label}] ${note}`,
-      `powershell -NoProfile -Command "$exe = if (Test-Path .\\ecm.exe) { '.\\ecm.exe' } else { 'ecm.exe' }; Add-Content -Path ${importFile} -Value '# run ${label} ${note}' -Encoding ASCII; $keep='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found|cofactor'; $imp='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found'; $n = (Get-Content -Path ${numbersFile})[${idx}]; if ($n.Length -ne ${lineLen(r)}) { Write-Host 'Stopped: line ${idx + 1} of ${numbersFile} is not the number this run was written for - the file has been replaced.'; exit 4 }; $n | & $exe ${args} 2>&1 | ForEach-Object { if ($_ -match $keep) { Write-Host $_; if ($_ -match $imp) { Add-Content -Path ${importFile} -Value $_ -Encoding ASCII } } }"`,
+      cmd(`echo [${label}] ${note}`),
+      cmd(`powershell -NoProfile -Command "$exe = if (Test-Path .\\ecm.exe) { '.\\ecm.exe' } else { 'ecm.exe' }; Add-Content -Path ${importFile} -Value '# run ${label} ${note}' -Encoding ASCII; $keep='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found|cofactor'; $imp='Input number|Using B1|Run \\d+ out of|Step \\d took|Found .*factor|Factor found'; $n = @(Get-Content -Path ${numbersFile})[${idx}]; if ($n.Length -ne ${lineLen(r)}) { Write-Host 'Stopped: line ${idx + 1} of ${numbersFile} is not the number this run was written for - the file has been replaced.'; exit 4 }; $n | & $exe ${args} 2>&1 | ForEach-Object { if ($_ -match $keep) { Write-Host $_; if ($_ -match $imp) { Add-Content -Path ${importFile} -Value $_ -Encoding ASCII } } }"`),
       `if errorlevel 4 exit /b 4`,
     ];
   }
