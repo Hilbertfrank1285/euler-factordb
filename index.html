@@ -7941,14 +7941,15 @@ const EXPORT_PREFS = {
   cores: 'eulerFDB_exportCores_v1', platform: 'eulerFDB_exportPlatform_v1', login: 'eulerFDB_serverLogin_v1',
 };
 // PURE: the form's starting values, from what `get` (localStorage.getItem) holds.
-// "Which entries" comes filled in with the whole range (0-35000: every entry the page
-// knows, top = _maxLoadedN()) rather than blank, so what "all" is stands there and a
-// narrower range is an edit of it. It is not remembered: an export narrowed to
-// 0-1000 would otherwise make the next one small without anyone asking for that.
+// "Which entries" comes filled in with the owner's usual range, E(1174)–E(10000), so
+// the usual export is Enter and a different range an edit of it. It is not remembered:
+// an export narrowed to 0-1000 would otherwise make the next one small without anyone
+// asking for that. Blank, or the whole range (0-35000, top = _maxLoadedN()), means all.
+const EXPORT_RANGE_DEFAULT = '1174-10000';
 function exportFormDefaults(get, top) {
   const v = (k, d) => { try { const x = get(EXPORT_PREFS[k]); return x == null ? d : String(x); } catch (e) { return d; } };
   return {
-    cap: v('cap', '1000'), range: top > 0 ? '0-' + top : '', weight: v('weight', '1'),
+    cap: v('cap', '1000'), range: EXPORT_RANGE_DEFAULT, weight: v('weight', '1'),
     queue: v('queue', 'add') === 'replace' ? 'replace' : 'add', cores: v('cores', ''),
     platform: v('platform', 'bat') === 'sh' ? 'linux' : 'win', login: v('login', ''), rank: '1',
   };
@@ -8014,7 +8015,7 @@ function exportFormHtml(d, ctx) {
   return `<form class="export-form" novalidate>
     <div class="ef-title">Export ECM runs</div>
     ${text('cap', 'How much work', d.cap, '400 = that many runs, best first · 8h, 90m, 2d = as many as fit in that CPU time')}
-    ${text('range', 'Which entries', d.range, 'as filled in (or blank) = all · 500-600 = an E(n) range · <t20 = entries whose ECM is below t20')}
+    ${text('range', 'Which entries', d.range, 'blank = all · 500-600 = an E(n) range · <t20 = entries whose ECM is below t20')}
     ${text('weight', 'Weight for entries nothing is known about', d.weight, '1 = no preference · 2 = count them twice · 0 = leave them out')}
     ${text('cores', 'Cores per machine', d.cores, '8 = one machine · 24,16,8 = three machines · blank = one core')}
     ${ctx.held ? radios('queue', 'Queued runs', d.queue, [['add', 'add — for another machine'], ['replace', 'replace — it is stopped or done']],
